@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "刻度 · Edge 网站记录",
-  "version": "0.4.0",
-  "description": "在本机刻度记录前台网站和页面的使用时间，不拦截网页。",
+  "name": "刻度 · Edge 网站记录与专注",
+  "version": "0.5.0",
+  "description": "在本机记录前台网页的使用时间，并在专注期间执行网页白名单。",
   "permissions": [
     "tabs",
     "storage",
@@ -13,7 +13,7 @@
     "service_worker": "service-worker.js"
   },
   "action": {
-    "default_title": "刻度网站记录",
+    "default_title": "刻度网站记录与专注",
     "default_popup": "popup.html"
   },
   "content_scripts": [
@@ -27,6 +27,11 @@
         "content.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["focus-content.js"],
+      "run_at": "document_start"
     }
   ],
   "host_permissions": [

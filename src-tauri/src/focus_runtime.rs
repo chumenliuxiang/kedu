@@ -8,7 +8,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::{
-    domain::{FocusNotification, ScheduleNotification},
+    domain::{FocusNotification, RestrictionCause, RestrictionNotice, ScheduleNotification},
+    focus_guard::{self, Block},
     platform, show_main_window,
     storage::Storage,
     AppState,
@@ -161,10 +162,13 @@ pub fn start(storage: Storage, app: AppHandle, test_mode: bool) {
         let _ = storage.take_schedule_notifications(chrono::Utc::now().timestamp_millis());
         let mut phase = initial.map(|session| (session.id, session.status));
         let mut last_tick = Instant::now() - Duration::from_secs(1);
-        let mut last_check = Instant::now() - Duration::from_secs(5);
+        let mut next_check = Instant::now();
         let mut presentation = GuardPresentation::default();
         loop {
-            let changed_window = match receiver.recv_timeout(Duration::from_secs(1)) {
+            let wait = next_check
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(20), Duration::from_secs(1));
+            let changed_window = match receiver.recv_timeout(wait) {
                 Ok(()) => true,
                 Err(RecvTimeoutError::Timeout) => false,
                 // In isolated mode no OS hook owns the sender.
@@ -189,6 +193,9 @@ pub fn start(storage: Storage, app: AppHandle, test_mode: bool) {
                         if next != phase {
                             phase = next;
                             phase_changed = true;
+                            if phase.as_ref().is_none_or(|(_, state)| state != "focusing") {
+                                focus_guard::reset_grace();
+                            }
                             let _ = app.emit("focus-updated", current);
                         }
                     }
@@ -249,19 +256,24 @@ pub fn start(storage: Storage, app: AppHandle, test_mode: bool) {
                 }
             }
             if (!test_mode || test_target.is_some())
-                && (changed_window
-                    || phase_changed
-                    || last_check.elapsed() >= Duration::from_secs(5))
+                && (changed_window || phase_changed || Instant::now() >= next_check)
             {
-                last_check = Instant::now();
-                if let Err(error) = enforce_foreground(
+                let interval = if phase.as_ref().is_some_and(|(_, state)| state == "focusing") {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(5)
+                };
+                next_check = Instant::now() + interval;
+                match enforce_foreground(
                     &storage,
                     &app,
                     test_target.as_deref(),
                     &mut presentation,
                     changed_window,
                 ) {
-                    eprintln!("foreground guard failed: {error}");
+                    Ok(Some(remaining)) => next_check = next_check.min(Instant::now() + remaining),
+                    Ok(None) => {}
+                    Err(error) => eprintln!("foreground guard failed: {error}"),
                 }
             }
         }
@@ -274,13 +286,18 @@ fn enforce_foreground(
     test_target: Option<&std::path::Path>,
     presentation: &mut GuardPresentation,
     activated: bool,
-) -> Result<(), String> {
+) -> Result<Option<Duration>, String> {
     let window = platform::foreground_window_id();
-    if window == 0 || platform::is_essential_foreground() {
-        return Ok(());
+    if window == 0 {
+        return Ok(None);
+    }
+    if platform::is_essential_foreground() {
+        focus_guard::reset_grace();
+        presentation.clear();
+        return Ok(None);
     }
     let Some(activity) = platform::foreground_activity(u64::MAX) else {
-        return Ok(());
+        return Ok(None);
     };
     if test_target.is_some_and(|target| {
         std::path::Path::new(&activity.process_path)
@@ -289,22 +306,67 @@ fn enforce_foreground(
             .as_deref()
             != Some(target)
     }) {
-        return Ok(());
+        return Ok(None);
     }
     if platform::foreground_window_id() != window {
-        return Ok(());
+        return Ok(None);
     }
-    // Websites are recording-only. Only application focus and daily quotas may
-    // redirect to the guard page; an old browser policy cannot intervene.
-    let notice = storage.restriction_for(&activity)?;
+    let mut notice = storage.restriction_for(&activity)?;
+    let focus = storage.active_focus()?;
+    let preferences = storage.focus_preferences()?;
+    let app_blocked = notice
+        .as_ref()
+        .is_some_and(|notice| notice.causes.iter().any(|cause| cause.kind == "focus"));
+    if !focus_guard::still_foreground(&activity, window) {
+        return Ok(None);
+    }
+    let decision = focus_guard::evaluate(
+        storage,
+        &activity,
+        window,
+        focus.as_ref(),
+        &preferences,
+        app_blocked,
+    )?;
+    let wait = (!decision.remaining.is_zero()).then_some(decision.remaining);
+    if wait.is_some() || decision.browser_can_handle || decision.block.is_none() {
+        // Daily quotas are independent of the focus grace and Edge overlay.
+        if let Some(notice) = notice.as_mut() {
+            notice.causes.retain(|cause| cause.kind == "daily");
+        }
+    } else if let (Some(block), Some(focus)) = (
+        decision.block.filter(|block| *block != Block::Application),
+        focus,
+    ) {
+        let reason = match block {
+            Block::UnsupportedBrowser => "此浏览器尚未支持网页限制，请使用已连接的 Edge。",
+            Block::BrowserUnconfirmed => "无法确认 Edge 当前页面。请重新加载刻度扩展并刷新网页。",
+            Block::Website => "Edge 扩展无法遮挡该页面。请切回允许的网页。",
+            Block::Application => unreachable!(),
+        };
+        let notice = notice.get_or_insert_with(|| RestrictionNotice {
+            app_name: activity.app_name.clone(),
+            title: activity.title.clone(),
+            causes: Vec::new(),
+            subject_kind: "application".into(),
+            subject: crate::app_identity::canonical_executable(&activity.process_path),
+            focus_reason: None,
+        });
+        notice.focus_reason = Some(reason.into());
+        notice.causes.push(RestrictionCause {
+            rule_id: 0,
+            rule_name: focus.label,
+            kind: "focus".into(),
+            used_seconds: 0,
+            limit_seconds: 0,
+        });
+    }
+    let notice = notice.filter(|notice| !notice.causes.is_empty());
     if let Some(notice) = notice {
-        let guard_mode = storage.focus_preferences()?.window_guard_mode;
+        let guard_mode = preferences.window_guard_mode;
         // Recheck title too: a browser can change tabs without changing HWND.
-        if !platform::foreground_activity(u64::MAX).is_some_and(|current| {
-            current.process_path == activity.process_path && current.title == activity.title
-        }) || !platform::foreground_matches(window)
-        {
-            return Ok(());
+        if !focus_guard::still_foreground(&activity, window) {
+            return Ok(wait);
         }
         let key = format!(
             "{}:{}:{:?}:{guard_mode}",
@@ -317,7 +379,7 @@ fn enforce_foreground(
                 .collect::<Vec<_>>()
         );
         if !presentation.should_present(window, key, activated, Instant::now()) {
-            return Ok(());
+            return Ok(wait);
         }
         let state = app.state::<AppState>();
         if let Ok(mut pending) = state.pending_restriction.lock() {
@@ -332,5 +394,5 @@ fn enforce_foreground(
     } else {
         presentation.clear();
     }
-    Ok(())
+    Ok(wait)
 }

@@ -101,6 +101,8 @@ mod category_tests;
 mod focus_engine;
 #[path = "focus_statistics.rs"]
 pub(crate) mod focus_statistics;
+#[path = "focus_web_whitelist.rs"]
+pub(crate) mod focus_web_whitelist;
 #[path = "limit_reminders.rs"]
 mod limit_reminders;
 #[path = "statistics.rs"]
@@ -2023,6 +2025,7 @@ impl Storage {
         }
         if focus_is_blocking
             && !focus_exception
+            && self.focus_preferences()?.application_restriction
             && !self.focus_allowed("application", &subject, now)?
         {
             causes.push(RestrictionCause {
@@ -2042,6 +2045,7 @@ impl Storage {
                 causes,
                 subject_kind: "application".into(),
                 subject,
+                focus_reason: None,
             }))
         }
     }
@@ -2059,8 +2063,8 @@ impl Storage {
         let mut causes = Vec::new();
         let rules = self.list_rules()?;
         let domain = normalize_domain(&activity.domain);
-        // This release applies focus protection to applications only. Existing
-        // website statistics and daily quotas remain independent and unchanged.
+        // This helper only evaluates legacy daily quotas. The active browser
+        // focus policy checks the confirmed foreground page separately.
         for rule in rules.iter().filter(|rule| rule.enabled) {
             let applies = if rule.target_kind == "website" {
                 domain_matches(&activity.domain, &rule.target_pattern)
@@ -2106,6 +2110,7 @@ impl Storage {
                 causes,
                 subject_kind: "website".into(),
                 subject: domain,
+                focus_reason: None,
             }))
         }
     }

@@ -165,6 +165,9 @@ impl Default for FocusAppearance {
 #[serde(rename_all = "camelCase", default)]
 pub struct FocusPreferences {
     pub window_guard_mode: String,
+    pub application_restriction: bool,
+    pub website_restriction: bool,
+    pub restriction_grace_seconds: u8,
     pub pause_minutes: i64,
     pub rest_minutes: i64,
     pub notifications_enabled: bool,
@@ -179,6 +182,9 @@ impl Default for FocusPreferences {
     fn default() -> Self {
         Self {
             window_guard_mode: "reminder".into(),
+            application_restriction: true,
+            website_restriction: true,
+            restriction_grace_seconds: 3,
             pause_minutes: 5,
             rest_minutes: 5,
             notifications_enabled: true,
@@ -311,6 +317,8 @@ pub struct RestrictionNotice {
     pub causes: Vec<RestrictionCause>,
     pub subject_kind: String,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

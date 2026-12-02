@@ -44,6 +44,7 @@ kbd {
 .sb-badge { width: 7px; height: 7px; border-radius: 50%; background: var(--kd-warning-fill); box-shadow: 0 0 0 2px var(--kd-sidebar-solid); animation: kd-pulse 2.4s ease-in-out infinite; }
 @keyframes kd-pulse { 50% { opacity: .45; } }
 .sb-footer { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--kd-line); }
+.sb-update { margin-inline-start: auto; color: var(--kd-accent-ink); font-size: 11px; font-weight: 600; }
 
 .sb-live {
   display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border-radius: 11px; text-align: left;

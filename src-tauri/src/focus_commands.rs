@@ -19,7 +19,7 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 pub async fn get_browser_protection_status(
 ) -> Result<crate::browser::BrowserProtectionStatus, String> {
-    blocking(|| Ok(crate::browser::protection_status())).await
+    blocking(|| Ok(crate::focus_guard::status())).await
 }
 
 #[tauri::command]

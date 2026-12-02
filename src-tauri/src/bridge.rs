@@ -9,7 +9,8 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
 use crate::{
     browser::{self, BrowserObservation},
-    domain::{WebActivity, WebExceptionRequest, WebsiteObservation},
+    domain::{FocusWhitelistInput, WebActivity, WebExceptionRequest, WebsiteObservation},
+    focus_guard,
     storage::Storage,
 };
 
@@ -52,6 +53,100 @@ fn origin_allowed(request: &Request) -> bool {
                         || origin.starts_with("http://localhost:")))
         })
         .unwrap_or(true)
+}
+
+fn extension_origin(request: &Request) -> Option<String> {
+    let origin = request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("Origin"))?
+        .value
+        .as_str();
+    let id = origin
+        .strip_prefix("chrome-extension://")
+        .or_else(|| origin.strip_prefix("edge-extension://"))?;
+    (id.len() == 32 && id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)))
+        .then(|| origin.to_owned())
+}
+
+fn handle_focus_policy(mut request: Request, storage: &Storage) {
+    let Some(origin) = extension_origin(&request) else {
+        return json_error(request, 403, "只接受浏览器扩展请求");
+    };
+    if request.method() == &Method::Options {
+        return respond(request, 204, String::new());
+    }
+    if request.method() != &Method::Post
+        || !request.headers().iter().any(|header| {
+            header.field.equiv("Content-Type")
+                && header.value.as_str().split(';').next() == Some("application/json")
+        })
+    {
+        return json_error(request, 415, "需要 JSON 格式");
+    }
+    if request.url() == "/v4/focus/observe" {
+        let input = match read_json(&mut request) {
+            Ok(input) => input,
+            Err(error) => return json_error(request, 400, &error),
+        };
+        match focus_guard::observe(storage, &origin, input) {
+            Ok(result) => respond(
+                request,
+                200,
+                serde_json::to_string(&result).unwrap_or_default(),
+            ),
+            Err(error) => json_error(request, 500, &error),
+        }
+        return;
+    }
+    let preview = request.url() == "/v4/focus/preview";
+    if !preview && request.url() != "/v4/focus/add" {
+        return json_error(request, 404, "接口不存在");
+    }
+    #[derive(serde::Deserialize)]
+    struct Rule {
+        kind: String,
+        target: String,
+    }
+    let rule: Rule = match read_json(&mut request) {
+        Ok(rule) => rule,
+        Err(error) => return json_error(request, 400, &error),
+    };
+    if !matches!(
+        rule.kind.as_str(),
+        "website" | "website-page" | "website-path"
+    ) {
+        return json_error(request, 400, "请选择网页白名单类型");
+    }
+    let target =
+        match crate::storage::focus_web_whitelist::normalized_web_rule(&rule.kind, &rule.target) {
+            Ok(target) => target,
+            Err(error) => return json_error(request, 400, &error),
+        };
+    if preview {
+        return respond(
+            request,
+            200,
+            serde_json::json!({ "target": target }).to_string(),
+        );
+    }
+    match storage.save_focus_whitelist(FocusWhitelistInput {
+        id: None,
+        target_kind: rule.kind,
+        display_name: target.clone(),
+        target,
+        path: None,
+    }) {
+        Ok(rule) => respond(
+            request,
+            200,
+            serde_json::json!({
+                "target": rule.target, "availableAt": rule.available_at
+            })
+            .to_string(),
+        ),
+        Err(error) => json_error(request, 400, &error),
+    }
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(request: &mut Request) -> Result<T, String> {
@@ -266,6 +361,9 @@ fn handle_test_statistics(mut request: Request, storage: &Storage) {
 }
 
 fn handle(request: Request, storage: &Storage) {
+    if request.url().starts_with("/v4/focus/") {
+        return handle_focus_policy(request, storage);
+    }
     if !origin_allowed(&request) {
         return json_error(request, 403, "只接受本机浏览器扩展请求");
     }

@@ -1,1 +1,22 @@
 *{box-sizing:border-box}body{margin:0;width:320px;background:#fff;color:#263936;font:12px "Microsoft YaHei UI","Segoe UI",sans-serif}main{padding:18px}header{display:flex;align-items:center;gap:10px}.mark{display:grid;place-items:center;width:30px;height:30px;border-radius:9px;background:#e9f2ee;color:#387463;font-size:16px;font-weight:700}h1{font-size:14px;font-weight:650;margin:0;flex:1}button{font:inherit;border:1px solid #dfe6e2;background:#fff;color:#52665f;border-radius:6px;padding:5px 9px;cursor:pointer}button:focus-visible{outline:2px solid #3d826d;outline-offset:2px}button:disabled{opacity:.5;cursor:wait}#status{margin:20px 0 15px;font-size:15px;font-weight:600}.recording{color:#34735e}.waiting{color:#6d756e}dl{margin:0;padding:12px 0;border-block:1px solid #edf0ee;display:grid;gap:10px}dl div{display:flex;justify-content:space-between;gap:12px}dt{color:#7a8580}dd{margin:0;font-variant-numeric:tabular-nums}.hint{color:#7a8580;line-height:1.7;font-size:11px;margin:12px 0 0}
+form { display: grid; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid #edf0ee; }
+form h2 { font-size: 14px; font-weight: 650; margin: 0 0 2px; }
+form label { color: #496257; }
+form label[hidden] { display: none; }
+input, select { display: block; width: 100%; min-width: 0; font: inherit; color: inherit;
+  background: #fff; border: 1px solid #dfe6e2; border-radius: 6px; padding: 7px 8px; }
+input { margin-top: 5px; }
+input:focus-visible, select:focus-visible { outline: 2px solid #3d826d; outline-offset: 2px; }
+output { overflow-wrap: anywhere; max-height: 90px; overflow: auto; padding: 8px;
+  border-radius: 6px; background: #f0f5f2; color: #304b3f; min-height: 30px; }
+output:empty { display: none; }
+form .hint { color: #496257; margin: 0; }
+form .hint:empty { display: none; }
+#whitelist-save { justify-self: start; background: #34735e; color: #fff; border-color: #34735e; }
+@media (prefers-color-scheme: dark) {
+  body, input, select, button { background: #192822; color: #e0eee6; }
+  button, input, select, form, dl { border-color: #3b5449; }
+  .waiting, .hint, dt, form label, form .hint { color: #b3c7bc; }
+  .recording { color: #8bcab0; }
+  output { background: #263d32; color: #def0e6; }
+}

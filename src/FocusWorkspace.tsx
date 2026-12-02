@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as api from "./api";
-import type { FocusAppearance, FocusState, FocusTask, FocusTaskInput, FocusWhitelistInput, FocusWorkspaceData, ScheduleImport, ScheduleImportItem, ScheduleItem, TargetCatalog } from "./types";
+import type { FocusAppearance, FocusState, FocusTask, FocusTaskInput, FocusWhitelistInput, FocusWorkspaceData, ScheduleImport, ScheduleImportItem, ScheduleItem, TargetCatalog, WebsiteWhitelistKind } from "./types";
 import { ApplicationIcon, useApplicationIcons } from "./components/ApplicationIcon";
 import { TargetPicker } from "./components/TargetPicker";
 import { usePolledQuery } from "./hooks/usePolledQuery";
@@ -88,15 +88,61 @@ function TaskEditor({ task, pauseMinutes, close, save }: { task: FocusTask | nul
   </form></Modal>;
 }
 
+const websiteScopes: { value: WebsiteWhitelistKind; label: string; placeholder: string; description: string }[] = [
+  { value: "website-page", label: "指定页面", placeholder: "https://example.com/course/lesson-1", description: "仅放行指定页面。" },
+  { value: "website-path", label: "网址路径", placeholder: "https://example.com/course/", description: "放行该网址路径及其下的页面。" },
+  { value: "website", label: "整个网站", placeholder: "example.com", description: "放行整个网站及其子域名。" },
+];
+
 function Whitelist({ workspace, catalog, close, changed }: { workspace: FocusWorkspaceData; catalog: TargetCatalog; close: () => void; changed: () => Promise<void> }) {
-  const [selected, setSelected] = useState<FocusWhitelistInput | null>(null); const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<"application" | "website">("application");
+  const [selected, setSelected] = useState<FocusWhitelistInput | null>(null);
+  const [scope, setScope] = useState<WebsiteWhitelistKind>("website-page");
+  const [address, setAddress] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const now = useVisibleClock();
   const applications = workspace.whitelist.filter(item => item.targetKind === "application");
+  const websites = workspace.whitelist.filter(item => item.targetKind !== "application");
+  const selectedScope = websiteScopes.find(item => item.value === scope);
   const icons = useApplicationIcons(applications.map(item => item.path || item.target));
-  const act = async (action: () => Promise<unknown>) => { if (busy) return; setBusy(true); setError(""); try { await action(); await changed(); } catch (reason) { setError(String(reason)); } finally { setBusy(false); } };
-  return <Modal title="全局白名单" close={close} wide><div className="fw-whitelist-add"><TargetPicker kind="application" value={selected?.target ?? ""} catalog={catalog} onChange={(target, displayName, path) => setSelected({ targetKind: "application", target, displayName, path: path ?? catalog.applications.find(app => app.executableName.toLowerCase() === target.toLowerCase())?.path })}/><button className="primary" disabled={!selected || busy} onClick={() => void act(async () => { if (selected) await api.saveFocusWhitelist(selected); setSelected(null); })}>添加</button></div>
+  const act = async (action: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try { await action(); await changed(); }
+    catch (reason) { setError(String(reason)); }
+    finally { setBusy(false); }
+  };
+  return <Modal title="全局白名单" close={close} wide closeBeforeRestore>
+    <Tabs value={tab} options={[{ value: "application", label: "应用" }, { value: "website", label: "网页" }]} label="白名单类型" onChange={value => { setTab(value); setError(""); }}/>
+    {tab === "application" ? <div role="tabpanel" aria-label="应用白名单">
+      <div className="fw-whitelist-add">
+        <TargetPicker kind="application" value={selected?.target ?? ""} catalog={catalog} onChange={(target, displayName, path) => setSelected({ targetKind: "application", target, displayName, path: path ?? catalog.applications.find(app => app.executableName.toLowerCase() === target.toLowerCase())?.path })}/>
+        <button className="primary" disabled={!selected || busy} onClick={() => void act(async () => { if (selected) await api.saveFocusWhitelist(selected); setSelected(null); })}>添加</button>
+      </div>
+      <ul className="fw-whitelist-grid">{applications.map(item => <li key={item.id}><button className="fw-launch-app" type="button" disabled={busy || item.availableAt > now} onClick={() => void act(() => api.launchFocusApplication(item.id))}><ApplicationIcon name={item.displayName} target={item.path || item.target} icons={icons}/><b>{item.displayName}</b>{item.availableAt > now && <small>等待生效</small>}</button><button type="button" className="fw-remove" aria-label={`移除 ${item.displayName}`} disabled={busy} onClick={() => void act(() => api.removeFocusWhitelist(item.id))}>×</button></li>)}</ul>
+      {!applications.length && <div className="fw-empty">尚未添加应用</div>}
+    </div> : <div role="tabpanel" aria-label="网页白名单">
+      <form className="fw-website-add" aria-label="添加网页白名单" onSubmit={event => {
+        event.preventDefault();
+        if (!address.trim()) return;
+        void act(async () => {
+          await api.saveFocusWhitelist({ targetKind: scope, target: address.trim(), displayName: address.trim() });
+          setAddress("");
+        });
+      }}>
+        <label>放行范围<select value={scope} disabled={busy} onChange={event => { setScope(event.target.value as WebsiteWhitelistKind); setError(""); }}>{websiteScopes.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label>
+        <label>网址<input type="text" inputMode="url" autoComplete="off" spellCheck={false} aria-describedby="fw-website-note" maxLength={4096} required disabled={busy} value={address} placeholder={selectedScope?.placeholder} onChange={event => { setAddress(event.target.value); setError(""); }}/></label>
+        <button className="primary" disabled={!address.trim() || busy}>添加</button>
+      </form>
+      <p className="fw-field-note" id="fw-website-note">{selectedScope?.description}也可通过 Edge 工具栏的刻度图标添加。</p>
+      {websites.length ? <ul className="fw-website-list">{websites.map(item => <li key={item.id}>
+        <div><code>{item.target}</code><small>{websiteScopes.find(scope => scope.value === item.targetKind)?.label}{item.availableAt > now && ` · ${Math.ceil((item.availableAt - now) / 1000)} 秒后生效`}</small></div>
+        <button type="button" className="secondary" aria-label={`移除 ${item.target}`} disabled={busy} onClick={() => void act(() => api.removeFocusWhitelist(item.id))}>移除</button>
+      </li>)}</ul> : <div className="fw-empty">尚未添加网页</div>}
+    </div>}
     {error && <p className="fw-error" role="alert">{error}</p>}
-    <ul className="fw-whitelist-grid">{applications.map(item => <li key={item.id}><button className="fw-launch-app" type="button" disabled={item.availableAt > Date.now()} onClick={() => void act(() => api.launchFocusApplication(item.id))}><ApplicationIcon name={item.displayName} target={item.path || item.target} icons={icons}/><b>{item.displayName}</b>{item.availableAt > Date.now() && <small>等待生效</small>}</button><button type="button" className="fw-remove" aria-label={`移除 ${item.displayName}`} onClick={() => void act(() => api.removeFocusWhitelist(item.id))}>×</button></li>)}</ul>
-    {!applications.length && <div className="fw-empty">尚未添加应用</div>}
     <footer><button type="button" className="secondary" onClick={close}>完成</button></footer>
   </Modal>;
 }
@@ -248,7 +294,7 @@ export function FocusWorkspace({ workspace, catalog, changed, timerRequest = 0, 
         {session.mode === "normal" && session.status === "focusing" && <p className="fw-pause-available">暂停可用 {secondsText(session.leaveRemainingMilliseconds)}</p>}
         <div className="fw-timer-tools"><button type="button" onClick={() => setWhitelist(true)}>白名单</button><button type="button" onClick={() => setAppearance(true)}>外观</button></div>
       </footer></>}
-    </section> : <><PageHeader title="专注" subtitle="选择任务开始计时；专注期间只允许白名单中的应用。" actions={<><button className="secondary" onClick={() => setWhitelist(true)}><Icon name="shield" size={14}/>白名单</button>{tab === "tasks" && <button className="primary" onClick={() => setEditing("new")}><Icon name="plus" size={14}/>添加任务</button>}</>}/><header className="fw-workspace-header"><Tabs value={tab} onChange={setTab} label="专注页面" options={[{ value: "tasks", label: "任务" }, { value: "schedule", label: "日程" }, { value: "statistics", label: "统计" }]}/>
+    </section> : <><PageHeader title="专注" subtitle="选择任务开始计时，按设置限制应用和网页。" actions={<><button className="secondary" onClick={() => setWhitelist(true)}><Icon name="shield" size={14}/>白名单</button>{tab === "tasks" && <button className="primary" onClick={() => setEditing("new")}><Icon name="plus" size={14}/>添加任务</button>}</>}/><header className="fw-workspace-header"><Tabs value={tab} onChange={setTab} label="专注页面" options={[{ value: "tasks", label: "任务" }, { value: "schedule", label: "日程" }, { value: "statistics", label: "统计" }]}/>
       {tab === "tasks" && workspace.tasks.length > 0 && <label className="fw-task-search"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.5 12.5 4 4"/></svg><input type="search" aria-label="搜索任务" placeholder="搜索任务" value={taskSearch} onChange={event => setTaskSearch(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setTaskSearch(""); }}/></label>}</header>
       {error && <p className="fw-error" role="alert">{error}</p>}{active && <button className="fw-resume-banner" onClick={() => setTimer(true)}><span className="fw-status-dot"/><span><b>{active.label}</b><small>{statusText(active)}</small></span><strong>返回计时<Icon name="chevronRight" size={14}/></strong></button>}
       {tab === "tasks" ? workspace.tasks.length ? visibleTasks.length ? <ul className="fw-task-list">{visibleTasks.map(task => <li key={task.id}><article><header><h2>{task.name}</h2><div><button className="fw-edit-task" aria-label={`编辑 ${task.name}`} title="编辑" onClick={() => setEditing(task)}><Icon name="edit" size={14}/></button><button className="fw-delete-task" aria-label={`删除 ${task.name}`} title="删除" onClick={() => { if (window.confirm(`删除“${task.name}”？历史专注记录会保留。`)) void run(() => api.deleteFocusTask(task.id)); }}><Icon name="trash" size={14}/></button></div></header><p>{task.timerKind === "countup" ? <b className="fw-countup-label">正向计时</b> : <><b>{task.durationMinutes}</b> 分钟</>}{task.mode === "strict" && <span>严格</span>}</p><footer><small>{task.todayCompleted ? `今日已专注 ${task.todayCompleted} 次` : "今日尚未开始"}</small><button className="primary fw-start" disabled={busy || Boolean(active && active.status !== "resting")} onClick={() => void run(async () => { await api.startFocusTask(task.id); setTimer(true); })}><Icon name="play" size={12}/>开始</button></footer></article></li>)}</ul> : <div className="fw-empty fw-empty-search"><p role="status">没有找到匹配的任务</p><button className="secondary" onClick={() => setTaskSearch("")}>清除搜索</button></div> : <div className="fw-empty fw-empty-tasks"><span className="fw-empty-icon"><Icon name="focus" size={28} strokeWidth={1.5}/></span><h2>还没有任务</h2><p>为常做的事建一个任务，例如“英语精读 · 25 分钟”，之后一键开始。</p><button className="primary" onClick={() => setEditing("new")}><Icon name="plus" size={14}/>添加任务</button></div> : tab === "schedule" ? <ScheduleList tasks={workspace.tasks} changed={changed}/> : <FocusStatistics refreshKey={`${session?.id}-${session?.status}-${workspace.tasks.map(task => `${task.id}:${task.name}`).join("|")}`}/>}</>}

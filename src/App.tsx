@@ -14,6 +14,7 @@ import { InsightsPage } from "./pages/InsightsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { FocusWorkspace, emptyFocusWorkspace, focusDisplay } from "./FocusWorkspace";
 import { usePolledQuery } from "./hooks/usePolledQuery";
+import { useAppUpdate } from "./hooks/useAppUpdate";
 import { Icon } from "./components/Icon";
 import { CommandPalette, type Command } from "./components/CommandPalette";
 import { pages, type Page } from "./shortcuts";
@@ -52,6 +53,8 @@ function LiveStatus({ dashboard, session, onOpenFocus, onOpenToday }: { dashboar
 
 function App() {
   const [page, setPage] = useState<Page>("today");
+  const updater = useAppUpdate();
+  const updateAvailable = "release" in updater.state;
   const [categoryRevision, setCategoryRevision] = useState(0);
   const [categoryRulesOpen, setCategoryRulesOpen] = useState(false);
   const [exchange, setExchange] = useState<ExchangeRequest | null>(null);
@@ -191,7 +194,7 @@ function App() {
       })}</nav>
       <div className="sb-footer">
         <LiveStatus dashboard={dashboard} session={liveSession} onOpenFocus={openTimer} onOpenToday={() => navigate("today")}/>
-        <button type="button" aria-label="设置" aria-current={page === "settings" ? "page" : undefined} className={`sb-settings ${page === "settings" ? "active" : ""}`} onClick={() => navigate("settings")}><Icon name="settings" size={17}/><span>设置</span></button>
+        <button type="button" aria-label="设置" aria-describedby={updateAvailable ? "sb-update" : undefined} aria-current={page === "settings" ? "page" : undefined} className={`sb-settings ${page === "settings" ? "active" : ""}`} onClick={() => navigate("settings")}><Icon name="settings" size={17}/><span>设置</span>{updateAvailable && <small className="sb-update" id="sb-update">有更新</small>}</button>
       </div>
     </aside>
     <main className="content" ref={content}>
@@ -203,7 +206,7 @@ function App() {
         {page === "focus" && <FocusWorkspace workspace={workspace} catalog={targetCatalog} changed={changed} timerRequest={timerRequest} modalOpen={Boolean(restriction)}/>}
         {page === "rules" && <LimitsWorkspace mode="limits" rules={rules} catalog={targetCatalog} classifications={classifications} openRule={openRule} openClassification={rule => { setEditingClassification(rule); classificationDialog.current?.showModal(); }} toggleRule={toggleRule} deleteRule={deleteRule} toggleClassification={toggleClassification} deleteClassification={deleteClassification}/>}
         {page === "classification" && <><div hidden={categoryRulesOpen}><ClassificationWorkspace revision={categoryRevision} onChanged={() => { setCategoryRevision(value => value + 1); refresh(); }} onRules={() => setCategoryRulesOpen(true)} onExchange={(mode, keys, query) => setExchange({ mode, keys, query })}/></div>{categoryRulesOpen && <><button className="kd-back kd-back-floating" onClick={() => { setCategoryRulesOpen(false); setCategoryRevision(value => value + 1); }}><Icon name="chevronLeft" size={16}/>返回分类</button><LimitsWorkspace mode="categories" rules={rules} catalog={targetCatalog} classifications={classifications} openRule={() => {}} openClassification={rule => { setEditingClassification(rule); classificationDialog.current?.showModal(); }} toggleRule={toggleRule} deleteRule={deleteRule} toggleClassification={toggleClassification} deleteClassification={deleteClassification}/></>}</>}
-        {page === "settings" && <SettingsPage onFocusSettingsSaved={changed}/>}
+        {page === "settings" && <SettingsPage onFocusSettingsSaved={changed} updater={updater}/>}
       </div>
     </main>
     <RuleDialog dialogRef={ruleDialog} editing={editingRule} catalog={targetCatalog} onSave={submitRule}/><ClassificationDialog dialogRef={classificationDialog} editing={editingClassification} catalog={targetCatalog} onSave={submitClassification}/>
@@ -227,7 +230,7 @@ function RestrictionScreen({ notice, focus, grant, pause, close, returnToTimer }
   return <dialog ref={dialog} className="restriction-screen" aria-label="使用受限" onCancel={event => { event.preventDefault(); if (hasFocus) returnToTimer(); else close(); }}><section>
     <div className="restriction-mark">{notice.subjectKind === "website" ? <span className="restriction-site-mark"><Icon name="globe" size={30}/></span> : <ApplicationIcon name={notice.appName} target={notice.subject ?? notice.appName} icons={icons} className="restriction-app-icon"/>}<span className="restriction-badge"><Icon name={hasFocus ? "focus" : "limits"} size={14} strokeWidth={2.2}/></span></div>
     <h2>{notice.appName}</h2><p>{hasFocus ? `正在专注：${focus?.label ?? notice.causes.find(cause => cause.kind === "focus")?.ruleName ?? "学习"}` : "今日额度已用完"}</p>
-    <div className="cause-list">{notice.causes.map(cause => <article key={`${cause.kind}-${cause.ruleId}`}><div><strong>{cause.kind === "focus" ? "不在专注白名单中" : cause.ruleName}</strong><span>{cause.kind === "focus" ? "专注期间暂不可用" : `今日已使用 ${formatDuration(cause.usedSeconds)}`}</span></div>{cause.kind === "daily" && <button disabled={busy} onClick={() => void act(() => grant(cause))}>追加 15 分钟</button>}</article>)}</div>
+    <div className="cause-list">{notice.causes.map(cause => <article key={`${cause.kind}-${cause.ruleId}`}><div><strong>{cause.kind === "focus" ? notice.focusReason ? "网页保护" : "不在专注白名单中" : cause.ruleName}</strong><span>{cause.kind === "focus" ? notice.focusReason ?? "专注期间暂不可用" : `今日已使用 ${formatDuration(cause.usedSeconds)}`}</span></div>{cause.kind === "daily" && <button disabled={busy} onClick={() => void act(() => grant(cause))}>追加 15 分钟</button>}</article>)}</div>
     {focus?.mode === "normal" && focus.status === "focusing" && focus.leaveRemainingMilliseconds > 0 && hasFocus && <button className="wrap-up" disabled={busy} onClick={() => void act(pause)}>暂停专注 · 可用 {Math.ceil(focus.leaveRemainingMilliseconds / 60000)} 分钟</button>}
     {error && <p role="alert" className="form-error">{error}</p>}<button className="primary kd-button-large restriction-back" onClick={hasFocus ? returnToTimer : close}>{hasFocus ? `${seconds} 秒后返回计时` : "好的"}</button>
   </section></dialog>;

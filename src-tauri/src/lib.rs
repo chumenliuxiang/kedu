@@ -1,4 +1,6 @@
 mod app_identity;
+#[cfg(windows)]
+mod app_updates;
 mod bridge;
 mod browser;
 mod category_commands;
@@ -9,6 +11,7 @@ mod commands;
 mod data_location;
 mod domain;
 mod focus_commands;
+mod focus_guard;
 mod focus_runtime;
 mod focus_statistics_commands;
 mod limit_commands;
@@ -295,6 +298,10 @@ pub fn run() {
     };
     let test_mode = data_location::test_data_dir().ok().flatten().is_some();
     let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(app_updates::AppUpdates::default());
     let builder = if test_mode {
         builder
     } else {
@@ -394,6 +401,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            app_updates::check_app_update,
+            #[cfg(windows)]
+            app_updates::download_app_update,
+            #[cfg(windows)]
+            app_updates::install_app_update,
             timeline_commands::get_timeline_workspace,
             timeline_commands::annotate_timeline,
             timeline_commands::undo_timeline_annotation,

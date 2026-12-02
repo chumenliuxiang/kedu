@@ -204,7 +204,7 @@ pub fn watch_foreground(sender: std::sync::mpsc::SyncSender<()>) {
             Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
             WindowsAndMessaging::{
                 DispatchMessageW, GetMessageW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
-                WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+                WINEVENT_OUTOFCONTEXT,
             },
         },
     };
@@ -234,7 +234,7 @@ pub fn watch_foreground(sender: std::sync::mpsc::SyncSender<()>) {
             Some(changed),
             0,
             0,
-            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            WINEVENT_OUTOFCONTEXT,
         );
         if hook.is_null() {
             eprintln!("foreground hook unavailable; periodic guard remains active");

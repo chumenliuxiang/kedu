@@ -1,12 +1,28 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="popup.css"><title>刻度网站记录</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><link rel="stylesheet" href="popup.css"><title>刻度</title></head>
 <body>
   <main>
     <header><span class="mark" aria-hidden="true">刻</span><h1>网站记录</h1><button id="refresh" type="button">刷新</button></header>
     <p id="status" role="status">正在检查…</p>
     <dl><div><dt>本机连接</dt><dd id="connection">—</dd></div><div><dt>最近收到</dt><dd id="received">—</dd></div><div><dt>最近写入</dt><dd id="written">—</dd></div></dl>
     <p id="message" class="hint"></p>
+    <form id="whitelist" aria-labelledby="whitelist-heading">
+      <h2 id="whitelist-heading">专注白名单</h2>
+      <label for="whitelist-scope">允许范围</label>
+      <select id="whitelist-scope" disabled>
+        <option value="website-page">当前页面</option>
+        <option value="website-path">网址路径</option>
+        <option value="website">整个网站</option>
+      </select>
+      <label id="whitelist-prefix" for="whitelist-path" hidden>
+        路径
+        <input id="whitelist-path" type="text" placeholder="/courses" maxlength="2048" spellcheck="false">
+      </label>
+      <output id="whitelist-preview" aria-label="放行地址"></output>
+      <p id="whitelist-feedback" class="hint" role="status"></p>
+      <button id="whitelist-save" type="submit" disabled>加入白名单</button>
+    </form>
   </main>
   <script src="popup.js"></script>
 </body>

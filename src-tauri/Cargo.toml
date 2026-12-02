@@ -1,6 +1,6 @@
 [package]
 name = "kedu"
-version = "0.6.0"
+version = "0.6.2"
 description = "Local-first Windows activity tracker and focus guard"
 authors = ["Kedu contributors"]
 edition = "2021"
@@ -49,6 +49,7 @@ url = "2"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
 quick-xml = "0.41"
+tauri-plugin-updater = "2.14.1"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

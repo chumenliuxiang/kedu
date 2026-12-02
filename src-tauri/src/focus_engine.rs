@@ -536,29 +536,88 @@ mod tests {
     }
 
     #[test]
-    fn website_whitelist_is_deferred_and_existing_entries_are_retained() {
-        let storage = store("website-whitelist-deferred");
+    fn website_whitelist_preserves_legacy_hosts_and_delays_new_permissions() {
+        let storage = store("website-whitelist");
         storage.connection().unwrap().execute(
             "INSERT INTO focus_whitelist(target_kind,target,display_name,available_at) VALUES('website','learn.example.com','学习网站',0)",
             [],
         ).unwrap();
-        let error = storage
-            .save_focus_whitelist(FocusWhitelistInput {
-                id: None,
-                target_kind: "website".into(),
-                target: "other.example.com".into(),
-                display_name: "其他网站".into(),
-                path: None,
-            })
-            .unwrap_err();
-        assert_eq!(error, "网站白名单暂未启用");
         let entries = storage.list_focus_whitelist().unwrap();
         assert!(entries
             .iter()
             .any(|entry| entry.target == "learn.example.com"));
-        assert!(storage
-            .focus_allowed("website", "unrelated.test", Utc::now().timestamp_millis())
+        let page = "https://other.example.com/watch?v=101";
+        let first = whitelist(&storage, "website-page", page);
+        let now = Utc::now().timestamp_millis();
+        assert!(storage.focus_website_allowed(page, now).unwrap());
+        let task = task(&storage, "countdown", 25, "normal");
+        storage.start_focus_task(task.id).unwrap();
+        assert_eq!(
+            whitelist(&storage, "website-page", page).available_at,
+            first.available_at
+        );
+        let scoped = whitelist(
+            &storage,
+            "website-path",
+            "https://other.example.com/courses/12/",
+        );
+        assert!((29_000..=31_000).contains(&(scoped.available_at - now)));
+        let lesson = "https://other.example.com/courses/12/lesson";
+        assert!(!storage
+            .focus_website_allowed(lesson, scoped.available_at - 1)
             .unwrap());
+        assert!(storage
+            .focus_website_allowed(lesson, scoped.available_at)
+            .unwrap());
+        storage.remove_focus_whitelist(scoped.id).unwrap();
+        assert!(!storage
+            .focus_website_allowed(lesson, scoped.available_at)
+            .unwrap());
+        assert!(storage
+            .focus_website_allowed("https://child.learn.example.com/lesson", now)
+            .unwrap());
+        assert!(!storage
+            .focus_website_allowed("https://learn.example.com.evil.test/", now)
+            .unwrap());
+    }
+
+    #[test]
+    fn switching_off_application_focus_keeps_daily_quota() {
+        let storage = store("scope-daily-quota");
+        let task = task(&storage, "countdown", 25, "normal");
+        storage.start_focus_task(task.id).unwrap();
+        assert!(storage
+            .restriction_for(&activity("chat"))
+            .unwrap()
+            .is_some());
+        storage
+            .save_focus_preferences(FocusPreferences {
+                application_restriction: false,
+                ..FocusPreferences::default()
+            })
+            .unwrap();
+        assert!(storage
+            .restriction_for(&activity("chat"))
+            .unwrap()
+            .is_none());
+        storage
+            .create_rule(NewLimitRule {
+                name: "聊天".into(),
+                target_kind: "application".into(),
+                target_pattern: "chat.exe".into(),
+                group_name: String::new(),
+                daily_limit_minutes: 1,
+            })
+            .unwrap();
+        let now = Utc::now().timestamp_millis();
+        storage.connection().unwrap().execute(
+            "INSERT INTO activity_segments(started_at,ended_at,app_name,process_path,title,idle)
+             VALUES(?1,?2,'chat','C:\\Apps\\chat.exe','测试',0)",
+            params![now - 180_000, now],
+        ).unwrap();
+        let notice = storage.restriction_for(&activity("chat")).unwrap().unwrap();
+        assert_eq!(notice.causes.len(), 1);
+        assert_eq!(notice.causes[0].kind, "daily");
     }
 
     #[test]
@@ -1476,6 +1535,9 @@ fn validate_preferences(preferences: &FocusPreferences) -> Result<(), String> {
     ) {
         return Err("请选择有效的窗口拦截方式".into());
     }
+    if preferences.restriction_grace_seconds > 30 {
+        return Err("拦截缓冲时长需要在 0 到 30 秒之间".into());
+    }
     if !(0..=60).contains(&preferences.pause_minutes) {
         return Err("累计暂停时长需要在 0 到 60 分钟之间".into());
     }
@@ -1949,8 +2011,10 @@ impl Storage {
                 }
                 crate::app_identity::canonical_executable(&input.target)
             }
-            "website" => return Err("网站白名单暂未启用".into()),
-            _ => return Err("白名单只支持应用".into()),
+            "website" | "website-page" | "website-path" => {
+                focus_web_whitelist::normalized_web_rule(&input.target_kind, &input.target)?
+            }
+            _ => return Err("未知的白名单类型".into()),
         };
         if target.is_empty() || input.display_name.trim().is_empty() {
             return Err("请选择白名单目标".into());
@@ -1970,9 +2034,15 @@ impl Storage {
             )
             .map_err(|e| e.to_string())?;
         }
+        let path = if input.target_kind == "application" {
+            input.path
+        } else {
+            None
+        };
         tx.execute("INSERT INTO focus_whitelist(target_kind,target,display_name,path,available_at) VALUES(?1,?2,?3,?4,?5)
-            ON CONFLICT(target_kind,target) DO UPDATE SET display_name=excluded.display_name,path=excluded.path",
-            params![input.target_kind,target,input.display_name.trim(),input.path,available]).map_err(|e|e.to_string())?;
+            ON CONFLICT(target_kind,target) DO UPDATE SET display_name=excluded.display_name,path=excluded.path,
+                available_at=MIN(focus_whitelist.available_at,excluded.available_at)",
+            params![input.target_kind,target,input.display_name.trim(),path,available]).map_err(|e|e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         self.list_focus_whitelist()?
             .into_iter()
@@ -2017,14 +2087,14 @@ impl Storage {
         Ok(appearance)
     }
 
-    pub(super) fn focus_allowed(
+    pub(crate) fn focus_allowed(
         &self,
         kind: &str,
         subject: &str,
         now: i64,
     ) -> Result<bool, String> {
         if kind == "website" {
-            return Ok(true);
+            return self.focus_website_allowed(subject, now);
         }
         if kind == "application"
             && matches!(

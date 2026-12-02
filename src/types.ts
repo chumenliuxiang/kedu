@@ -6,10 +6,24 @@ export type TimelineItem = { id: number; sourceIds?: number[] | null; visitId?: 
 export type FocusState = { id: number; label: string; mode: "normal" | "strict"; startedAt: number; plannedEnd: number; leaveBudgetSeconds: number; leaveUsedSeconds: number; leaveRemainingSeconds: number; activeLeaveStartedAt: number | null; pendingEndAt: number | null; status: "focusing" | "away" | "resting" | "completed"; taskId: number | null; timerKind: "countdown" | "countup"; durationSeconds: number; elapsedMilliseconds: number; remainingMilliseconds: number | null; leaveRemainingMilliseconds: number; observedAt: number; breakEndsAt: number | null; restDurationSeconds: number; completedAt: number | null; completionReason: string | null };
 export type FocusTaskInput = { id?: number; name: string; timerKind: "countdown" | "countup"; durationMinutes: number; mode: "normal" | "strict" };
 export type FocusTask = FocusTaskInput & { id: number; todayCompleted: number; todayMilliseconds: number };
-export type FocusWhitelistInput = { id?: number; targetKind: "application" | "website"; target: string; displayName: string; path?: string | null };
+export type WebsiteWhitelistKind = "website" | "website-page" | "website-path";
+export type FocusWhitelistInput = { id?: number; targetKind: "application" | WebsiteWhitelistKind; target: string; displayName: string; path?: string | null };
 export type FocusWhitelistEntry = FocusWhitelistInput & { id: number; availableAt: number };
 export type FocusAppearance = { style: "normal" | "digital" | "flip"; size: "small" | "normal" | "large"; autoImmerse: boolean };
-export type FocusPreferences = { windowGuardMode: "reminder" | "minimize"; pauseMinutes: number; restMinutes: number; notificationsEnabled: boolean; soundEnabled: boolean; scheduleStartNotificationsEnabled: boolean; scheduleStartSoundEnabled: boolean; scheduleEndNotificationsEnabled: boolean; scheduleEndSoundEnabled: boolean };
+export type FocusPreferences = {
+  applicationRestriction: boolean;
+  websiteRestriction: boolean;
+  restrictionGraceSeconds: number;
+  windowGuardMode: "reminder" | "minimize";
+  pauseMinutes: number;
+  restMinutes: number;
+  notificationsEnabled: boolean;
+  soundEnabled: boolean;
+  scheduleStartNotificationsEnabled: boolean;
+  scheduleStartSoundEnabled: boolean;
+  scheduleEndNotificationsEnabled: boolean;
+  scheduleEndSoundEnabled: boolean;
+};
 export type FocusWorkspaceData = { tasks: FocusTask[]; session: FocusState | null; whitelist: FocusWhitelistEntry[]; appearance: FocusAppearance; preferences: FocusPreferences };
 export type Dashboard = { generatedAt: number; dayStartedAt:number; effectiveSeconds: number; trackedSeconds: number; currentActivity: { appName: string; processPath: string; title: string; idle: boolean; idleSeconds:number;idleExempt:boolean } | null; appUsage: AppUsage[]; siteUsage: AppUsage[]; timeline: TimelineItem[]; focus: FocusState | null };
 export type LimitRule = { id: number; name: string; targetKind: "application" | "website" | "group"; targetPattern: string; groupName: string; dailyLimitMinutes: number; enabled: boolean; usedSeconds: number; remainingSeconds: number };
@@ -20,7 +34,7 @@ export type AppSettings = { idleMinutes: number; countMediaWhileIdle: boolean; m
 export type RuntimeStatus = { dataPath:string; dataEarliestAt:number|null; dataLatestAt:number|null; lastSampleAt:number|null; lastWriteAt:number|null; collectorError:string|null };
 export type RankingPage = { items:AppUsage[]; total:number; offset:number; limit:number };
 export type RestrictionCause = { ruleId: number; ruleName: string; kind: "daily" | "focus"; usedSeconds: number; limitSeconds: number };
-export type RestrictionNotice = { subjectKind?: "application" | "website"; subject?: string; appName: string; title: string; causes: RestrictionCause[] };
+export type RestrictionNotice = { subjectKind?: "application" | "website"; subject?: string; appName: string; title: string; focusReason?: string | null; causes: RestrictionCause[] };
 export type ScheduleImportItem = { label: string; start: string; durationMinutes: number; mode: "normal" | "strict"; taskId?: number | null };
 export type ScheduleImport = { name: string; items: ScheduleImportItem[] };
 export type ScheduleItem = ScheduleImportItem & { id: number; date: string; sourceName: string; enabled: boolean; started: boolean };

@@ -32,8 +32,12 @@ __pycache__/
 # Local data, test artifacts and machine-specific maintenance records
 .claude/
 AGENTS.md
-/docs/
-/tools/
+/docs/*
+!/docs/update-release.md
+/tools/*
+!/tools/prepare_release.ps1
+!/tools/update-verifier/
+/tools/update-verifier/target/
 /public/tauri.svg
 /tests/*
 !/tests/website_extension_unit.cjs

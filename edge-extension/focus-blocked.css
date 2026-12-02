@@ -1,0 +1,11 @@
+body { margin: 0; min-height: 100vh; box-sizing: border-box; padding: 32px;
+  display: grid; place-items: center; background: #f5f8f6; color: #23362d;
+  font: 16px/1.55 system-ui, sans-serif; }
+main { width: min(100%, 420px); }
+h1 { font-size: clamp(22px, 4vw, 32px); margin: 0 0 10px; }
+p { margin: 10px 0 0; color: #4a6156; }
+#task { overflow-wrap: anywhere; font-weight: 600; }
+@media (prefers-color-scheme: dark) {
+  body { background: #14211b; color: #e1eee6; }
+  p { color: #baccc0; }
+}

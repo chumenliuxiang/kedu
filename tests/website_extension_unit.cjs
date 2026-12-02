@@ -16,12 +16,33 @@ function event() {
 function worker(store = {}) {
   let now = 100000;
   const calls = [];
+  const focusCalls = [];
+  const messages = [];
+  const tabUpdates = [];
+  let onFocus = async () => ({ state: "inactive" });
+  let canOverlay = true;
   let fail = false;
   const current = { window: { id: 1, focused: true, type: 'normal' }, tab: { id: 11, windowId: 1, url: 'https://example.com/first?token=private', title: 'First page' } };
   const events = Object.fromEntries(['activated','updated','removed','focus','committed','history','fragment','alarm','installed','startup','message'].map(name => [name,event()]));
   const chrome = {
-    storage: { session: { get: async key => ({ [key]: plain(store[key] ?? null) }), set: async data => Object.assign(store, plain(data)) } },
-    tabs: { query: async () => current.tab ? [plain(current.tab)] : [], onActivated: events.activated, onUpdated: events.updated, onRemoved: events.removed },
+    storage: { session: {
+      get: async key => ({ [key]: plain(store[key] ?? null) }),
+      set: async data => Object.assign(store, plain(data)),
+      remove: async key => { delete store[key]; },
+    } },
+    tabs: {
+      query: async () => current.tab ? [plain(current.tab)] : [],
+      sendMessage: async (tabId, message) => {
+        messages.push({ tabId, ...plain(message) });
+        if (!canOverlay) throw new Error("No content script");
+        return { applied: message.state === "blocked" };
+      },
+      update: async (tabId, update) => {
+        tabUpdates.push({ tabId, ...update });
+        if (current.tab.id === tabId) current.tab.url = update.url;
+      },
+      onActivated: events.activated, onUpdated: events.updated, onRemoved: events.removed,
+    },
     windows: { WINDOW_ID_NONE: -1, getLastFocused: async () => plain(current.window), onFocusChanged: events.focus },
     webNavigation: { onCommitted: events.committed, onHistoryStateUpdated: events.history, onReferenceFragmentUpdated: events.fragment },
     runtime: { id: 'kedu-test', getURL: value => `chrome-extension://kedu-test/${value}`, onMessage: events.message, onInstalled: events.installed, onStartup: events.startup },
@@ -29,8 +50,15 @@ function worker(store = {}) {
   };
   class Clock extends Date { static now() { return now; } }
   const context = vm.createContext({ URL, chrome, crypto: webcrypto, Date: Clock, AbortSignal, console,
+    setTimeout: () => 0, clearTimeout: () => {},
     fetch: async (url, options) => {
       if (fail) throw new Error('offline');
+      if (url.includes('/v4/focus/')) {
+        const packet = { url, body: JSON.parse(options.body) };
+        focusCalls.push(packet);
+        const response = await onFocus(packet);
+        return { ok: true, json: async () => response };
+      }
       calls.push({ url, body: options.body ? JSON.parse(options.body) : null });
       return { ok: true, json: async () => ({ accepted: true, bridgeOnline: true, extensionOnline: true, pageConfirmed: true }) };
     },
@@ -38,11 +66,14 @@ function worker(store = {}) {
   context.importScripts = name => vm.runInContext(source(name), context, { filename: name });
   vm.runInContext(source('service-worker.js'), context, { filename: 'service-worker.js' });
   return {
-    store, calls, current, events, context,
+    store, calls, focusCalls, messages, tabUpdates, current, events, context,
     tick: (ms = 1000) => { now += ms; }, offline: value => { fail = value; },
+    policy: handler => { onFocus = handler; }, overlay: value => { canOverlay = value; },
     run: code => vm.runInContext(code, context),
     settle: async () => { for (let n=0;n<30;n++) await new Promise(resolve => setImmediate(resolve)); },
-    message: (message, sender = { id:'kedu-test', url:'chrome-extension://kedu-test/popup.html' }) => new Promise(resolve => { if (!events.message.handlers[0](message, sender, resolve)) resolve(false); }),
+    message: (message, sender = { id:'kedu-test', url:'chrome-extension://kedu-test/popup.html' }) => new Promise(resolve => {
+      if (!events.message.fire(message, sender, resolve).some(Boolean)) resolve(false);
+    }),
   };
 }
 
@@ -176,7 +207,7 @@ test('offline bridge remains non-blocking and next observation reconnects', asyn
   assert.equal(h.calls.at(-1).body.sequence, 2);
 });
 
-test('popup checks recording endpoint; extension contains no restriction behavior', async () => {
+test('popup checks recording endpoint; focus uses a separate protocol', async () => {
   const h = worker(); await h.message({ type:'kedu:status' });
   assert.match(h.calls.at(-1).url, /\/v3\/recording\/status$/);
   assert.equal(await h.message({ type:'kedu:status' }, { id:'kedu-test', url:'https://example.com/', tab:h.current.tab }), false);
@@ -190,4 +221,88 @@ test('popup checks recording endpoint; extension contains no restriction behavio
   assert.equal(manifest.manifest_version, 3);
   for (const permission of ['tabs','storage','webNavigation','alarms']) assert.ok(manifest.permissions.includes(permission));
   assert.deepEqual(manifest.host_permissions, ['http://127.0.0.1:17361/*']);
+});
+
+test('foreground policy carries ordered observations and acknowledges the applied mask', async () => {
+  const h = worker();
+  h.policy(async () => ({ state: "grace", remainingMs: 2500 }));
+  await h.run('KeduFocus.wake()');
+  const first = h.focusCalls.at(-1).body;
+  assert.equal(first.url, h.current.tab.url);
+  assert.equal(first.observedAt, 100000);
+  assert.equal(first.overlayApplied, false);
+  assert.equal(h.messages.at(-1).state, "grace");
+  assert.equal(h.calls.length, 0);
+  h.tick(2500);
+  h.policy(async () => ({ state: "blocked", task: "学习" }));
+  await h.run('KeduFocus.wake()');
+  assert.equal(h.messages.at(-1).state, "blocked");
+  assert.equal(h.tabUpdates.length, 0);
+  h.tick(35);
+  await h.run('KeduFocus.wake()');
+  assert.equal(h.focusCalls.at(-1).body.overlayApplied, true);
+  assert.equal(h.focusCalls.at(-1).body.sequence, first.sequence + 2);
+  h.policy(async () => ({ state: "inactive" }));
+  await h.run('KeduFocus.wake()');
+  assert.equal(h.messages.at(-1).state, "inactive");
+  h.current.window.focused = false;
+  await h.run('KeduFocus.wake()');
+  assert.equal(h.focusCalls.at(-1).body.focused, false);
+});
+
+test('inactive heartbeat confirms a running extension without a foreground loop', async () => {
+  const h = worker();
+  h.current.window.focused = false;
+  await h.run('KeduFocus.wake()');
+  assert.equal(h.focusCalls.length, 0);
+  h.events.alarm.fire({ name: 'kedu-recording-check' });
+  await h.settle();
+  assert.equal(h.focusCalls.length, 1);
+  assert.equal(h.focusCalls[0].body.focused, false);
+});
+
+test('stale response cannot affect a tab the user already switched away from', async () => {
+  const h = worker();
+  let respond;
+  h.policy(({ body }) => body.tabId === 11
+    ? new Promise(resolve => { respond = resolve; })
+    : Promise.resolve({ state: "allowed" }));
+  const request = h.run('KeduFocus.wake()');
+  await h.settle();
+  h.current.tab = { id: 12, windowId: 1, url: 'https://study.test/', title: 'Study' };
+  h.events.activated.fire({ tabId: 12 });
+  respond({ state: "blocked" });
+  await request;
+  assert.deepEqual(h.messages.map(({ tabId, state }) => [tabId, state]), [[12, "allowed"]]);
+  assert.equal(h.tabUpdates.length, 0);
+});
+
+test('unshieldable page changes only its active tab and is restored on release', async () => {
+  const h = worker();
+  const original = h.current.tab.url = 'https://example.com/course.pdf';
+  h.overlay(false);
+  h.policy(async () => ({ state: "blocked", task: "学习" }));
+  await h.run('KeduFocus.wake()');
+  assert.deepEqual(h.tabUpdates, [{ tabId: 11, url: 'chrome-extension://kedu-test/focus-blocked.html' }]);
+  await h.run('KeduFocus.wake()');
+  assert.equal(h.focusCalls.at(-1).body.blockedUrl, original);
+  h.policy(async () => ({ state: "allowed" }));
+  await h.run('KeduFocus.wake()');
+  assert.deepEqual(h.tabUpdates.at(-1), { tabId: 11, url: original });
+});
+
+test('only the extension popup can preview and add the current foreground page', async () => {
+  const h = worker();
+  const page = (await h.message({ type: 'kedu:focus-current' })).page;
+  const fields = { ...page, kind: 'website-path', path: '/course/42?unused=1' };
+  h.policy(async ({ body }) => ({ target: body.target, availableAt: 130000 }));
+  const result = await h.message({ type: 'kedu:focus-preview', ...fields });
+  assert.equal(result.target, 'https://example.com/course/42');
+  assert.match(h.focusCalls.at(-1).url, /\/preview$/);
+  const update = { type: 'kedu:focus-add', ...fields };
+  assert.equal(await h.message(update, { id: 'kedu-test', url: h.current.tab.url, tab: h.current.tab }), false);
+  await h.message(update);
+  assert.ok(h.focusCalls.some(call => call.url.endsWith('/add') && call.body.target === result.target));
+  h.current.tab.url = 'https://other.test/';
+  assert.match((await h.message(update)).error, /网页已切换/);
 });

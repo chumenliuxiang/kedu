@@ -1,6 +1,8 @@
+const LOOPBACK_ORIGIN = "http://127.0.0.1:17361";
 importScripts("identity.js");
+importScripts("focus-worker.js");
 
-const BRIDGE = "http://127.0.0.1:17361/v3/recording";
+const BRIDGE = `${LOOPBACK_ORIGIN}/v3/recording`;
 const STATE_KEY = "keduRecording";
 const ALARM = "kedu-recording-check";
 
@@ -144,22 +146,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-chrome.tabs.onActivated.addListener(({ tabId }) => { void observe({ tabId }); });
-chrome.tabs.onUpdated.addListener((tabId, changes) => {
-  if (changes.url !== undefined || changes.title !== undefined || changes.status === "complete") void observe({ tabId });
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  void observe({ tabId });
+  void KeduFocus.wake();
 });
-chrome.tabs.onRemoved.addListener(() => { void observe(); });
+chrome.tabs.onUpdated.addListener((tabId, changes, tab) => {
+  if (changes.url !== undefined || changes.title !== undefined || changes.status === "complete") {
+    void observe({ tabId });
+    if (tab?.active !== false) void KeduFocus.wake();
+  }
+});
+chrome.tabs.onRemoved.addListener(() => { void observe(); void KeduFocus.wake(); });
 chrome.windows.onFocusChanged.addListener(windowId => {
   if (windowId === chrome.windows.WINDOW_ID_NONE) void enqueue(Promise.resolve(inactive()));
   else void observe();
+  void KeduFocus.wake();
 });
 function navigation(details) {
-  if (details.frameId === 0) void observe({ tabId: details.tabId });
+  if (details.frameId === 0) {
+    void observe({ tabId: details.tabId });
+    void KeduFocus.wake();
+  }
 }
 chrome.webNavigation.onCommitted.addListener(navigation);
 chrome.webNavigation.onHistoryStateUpdated.addListener(navigation);
 chrome.webNavigation.onReferenceFragmentUpdated.addListener(navigation);
-chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === ALARM) void observe(); });
-chrome.runtime.onInstalled.addListener(() => { void ensureAlarm(); void observe(); });
-chrome.runtime.onStartup.addListener(() => { void ensureAlarm(); void observe(); });
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm.name === ALARM) { void observe(); void KeduFocus.wake(true); }
+});
+chrome.runtime.onInstalled.addListener(() => { void ensureAlarm(); void observe(); void KeduFocus.wake(true); });
+chrome.runtime.onStartup.addListener(() => { void ensureAlarm(); void observe(); void KeduFocus.wake(true); });
 void ensureAlarm();

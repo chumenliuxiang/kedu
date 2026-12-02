@@ -220,7 +220,12 @@ export async function exportActivityCsv(start = 0, end = Date.now()): Promise<st
 let previewTasks: FocusTask[] = [];
 let previewWhitelist: FocusWhitelistEntry[] = [];
 let previewAppearance: FocusAppearance = { style: "normal", size: "normal", autoImmerse: false };
-export const defaultFocusPreferences: FocusPreferences = { windowGuardMode: "reminder", pauseMinutes: 5, restMinutes: 5, notificationsEnabled: true, soundEnabled: true, scheduleStartNotificationsEnabled: true, scheduleStartSoundEnabled: true, scheduleEndNotificationsEnabled: true, scheduleEndSoundEnabled: true };
+export const defaultFocusPreferences: FocusPreferences = {
+  applicationRestriction: true, websiteRestriction: true, restrictionGraceSeconds: 3,
+  windowGuardMode: "reminder", pauseMinutes: 5, restMinutes: 5, notificationsEnabled: true, soundEnabled: true,
+  scheduleStartNotificationsEnabled: true, scheduleStartSoundEnabled: true,
+  scheduleEndNotificationsEnabled: true, scheduleEndSoundEnabled: true,
+};
 let previewPreferences = { ...defaultFocusPreferences };
 type PreviewFocusHistory = { id: number; taskId: number | null; label: string; taskName?: string; startedAt: number; completedAt: number; elapsedMilliseconds: number; pauses: { startedAt: number; endedAt: number }[]; timerKind: "countdown" | "countup"; mode: "normal" | "strict"; completionReason: string };
 const previewHistory: PreviewFocusHistory[] = [];
@@ -275,6 +280,7 @@ export async function getFocusPreferences(): Promise<FocusPreferences> {
 }
 export async function saveFocusPreferences(preferences: FocusPreferences): Promise<FocusPreferences> {
   if (isDesktop()) return call("save_focus_preferences", { preferences });
+  if (!Number.isInteger(preferences.restrictionGraceSeconds) || preferences.restrictionGraceSeconds < 0 || preferences.restrictionGraceSeconds > 30) throw new Error("拦截缓冲需为 0–30 秒的整数");
   if (![preferences.pauseMinutes, preferences.restMinutes].every(value => Number.isInteger(value) && value >= 0 && value <= 60)) throw new Error("暂停和休息时长需为 0–60 分钟的整数");
   previewPreferences = { ...preferences }; return { ...previewPreferences };
 }
@@ -328,9 +334,18 @@ export async function skipFocusBreak(sessionId: number): Promise<FocusState> {
 }
 export async function saveFocusWhitelist(input: FocusWhitelistInput): Promise<FocusWhitelistEntry> {
   if (isDesktop()) return call("save_focus_whitelist", { input });
+  if (input.targetKind !== "application") {
+    const raw = input.target.trim();
+    const webAddress = input.targetKind === "website" && !raw.includes("://") ? `https://${raw}` : raw;
+    const address = URL.canParse(webAddress) ? new URL(webAddress) : null;
+    if (!address || !["https:", "http:"].includes(address.protocol) || address.username || address.password) throw new Error("请输入有效的 HTTP 或 HTTPS 地址");
+    const target = input.targetKind === "website" ? address.hostname : input.targetKind === "website-path" ? address.origin + address.pathname : address.href;
+    input = { ...input, target, displayName: target };
+  }
   const current = previewWhitelist.find(item => item.targetKind === input.targetKind && item.target === input.target);
   if (current) return current;
-  const entry = { ...input, id: input.id ?? ++previewId, availableAt: Date.now() + (mockFocus?.status === "focusing" ? 30_000 : 0) };
+  advancePreviewFocus();
+  const entry = { ...input, id: input.id ?? ++previewId, availableAt: Date.now() + (mockFocus && ["focusing", "away"].includes(mockFocus.status) ? 30_000 : 0) };
   previewWhitelist.push(entry); return entry;
 }
 export async function removeFocusWhitelist(id: number): Promise<void> {
@@ -347,7 +362,7 @@ export async function launchFocusApplication(id: number): Promise<void> {
 
 export async function getBrowserProtectionStatus(): Promise<import("./types").BrowserProtectionStatus> {
   if (isDesktop()) return call("get_browser_protection_status");
-  return { extensionOnline: false, pageConfirmed: false, state: "offline", domain: null, message: "网站保护未连接", lastSeenAt: null };
+  return { extensionOnline: false, pageConfirmed: false, state: "preview", domain: null, message: "桌面版支持 Edge 网页保护。", lastSeenAt: null };
 }
 export async function takeRestrictionNotice(): Promise<import("./types").RestrictionNotice | null> {
   if (isDesktop()) return call("take_restriction_notice");
