@@ -1,18 +1,5 @@
 use crate::domain::ActivityIdentity;
 
-/// A sound-only completion alert must not create a notification or activate UI.
-#[cfg(target_os = "windows")]
-pub fn play_focus_completion_sound() {
-    unsafe {
-        windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(
-            windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK,
-        );
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn play_focus_completion_sound() {}
-
 #[cfg(target_os = "windows")]
 mod icon;
 

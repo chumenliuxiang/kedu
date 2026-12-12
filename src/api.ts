@@ -4,6 +4,7 @@ import type { WebsitePages, WebsiteRecordingStatus, TimelineItem, UsageInsights 
 import type { FocusAppearance, FocusPreferences, FocusTask, FocusTaskInput, FocusWhitelistEntry, FocusWhitelistInput, FocusWorkspaceData } from "./types";
 import type { ActivityDetails, ActivityDetailsQuery, ActivityStatistics, ApplicationIconMap, AppSettings, ClassificationRule, Dashboard, ExceptionUsage, FocusState, LimitRule, NewClassificationRule, NewLimitRule, RankingPage, RuleChangeResult, RuntimeStatus, ScheduleImport, ScheduleImportItem, ScheduleItem, StatisticsExclusion, StatisticsQuery, StatisticsKind, TargetApplication, TargetCatalog } from "./types";
 import { scheduleDayMinute, scheduleLocalBounds, scheduleMinute } from "./scheduleTime";
+import { dateKey, shiftDate } from "./statisticsDates";
 import { createPreviewData } from "./previewData";
 
 export const isDesktop = () => "__TAURI_INTERNALS__" in window;
@@ -253,6 +254,20 @@ export async function listSchedule(date: string): Promise<ScheduleItem[]> {
   return readPreviewSchedule(date);
 }
 
+export async function scheduleAround(date: string) {
+  const adjacent = [shiftDate(date, -1), date, shiftDate(date, 1)];
+  return (await Promise.all(adjacent.filter(day => scheduleDayMinute(day) !== null).map(listSchedule))).flat();
+}
+
+export async function listScheduleWithPrevious(date: string) {
+  if (date !== dateKey(new Date())) return listSchedule(date);
+  return (await Promise.all([listSchedule(shiftDate(date, -1)), listSchedule(date)])).flat();
+}
+
+export function previewScheduleSound(stage: "start" | "end") {
+  return call<void>("preview_schedule_sound", { stage });
+}
+
 export async function importSchedule(date: string, schedule: ScheduleImport, { createTaskIndices = [] }: { createTaskIndices?: number[] } = {}): Promise<ScheduleItem[]> {
   if (isDesktop()) return call("import_schedule", { date, schedule, createTaskIndices });
   validatePreviewScheduleDate(date);
@@ -295,7 +310,10 @@ export async function setScheduleDayEnabled(date: string, enabled: boolean): Pro
   if (isDesktop()) return call("set_schedule_day_enabled", { date, enabled });
   validatePreviewScheduleDate(date);
   advancePreviewFocus();
-  for (const item of mockSchedules[date] ?? []) if (!item.started) item.enabled = enabled;
+  const now = Date.now();
+  for (const item of mockSchedules[date] ?? []) {
+    if (!item.started && (scheduleLocalBounds(item)?.end ?? 0) > now) item.enabled = enabled;
+  }
 }
 export async function saveScheduleItem(id: number | null, date: string, item: ScheduleImportItem): Promise<ScheduleItem> {
   if (isDesktop()) return call("save_schedule_item", { id, date, item });
@@ -341,6 +359,11 @@ function closePreviewPause(at: number) {
 }
 function finishPreviewFocus(at: number, reason: string) {
   if (!mockFocus || mockFocus.completedAt !== null) return;
+  const slot = Object.values(mockSchedules).flat().find(item => item.startedFocusId === mockFocus?.id);
+  if (slot) {
+    slot.completedMs = mockFocus.elapsedMilliseconds;
+    slot.completionReason = reason;
+  }
   closePreviewPause(at);
   mockFocus = { ...mockFocus, status: mockFocus.restDurationSeconds ? "resting" : "completed", completedAt: at, completionReason: reason, breakEndsAt: at + mockFocus.restDurationSeconds * 1000, activeLeaveStartedAt: null };
   previewHistory.push({ id: mockFocus.id, taskId: mockFocus.taskId, label: mockFocus.label, startedAt: mockFocus.startedAt, completedAt: at, elapsedMilliseconds: mockFocus.elapsedMilliseconds, pauses: previewPauses.map(pause => ({ ...pause })), timerKind: mockFocus.timerKind, mode: mockFocus.mode, completionReason: reason });

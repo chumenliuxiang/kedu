@@ -1,0 +1,8 @@
+.schedule-time-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, .72fr);
+  gap: 6px 12px;
+}
+.schedule-time-fields label, .schedule-time-fields input { min-width: 0; width: 100%; }
+.schedule-time-fields small { margin-left: 6px; font-size: 11px; color: var(--kd-accent-ink); }
+.schedule-time-fields .fw-error { grid-column: 1 / -1; }

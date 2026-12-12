@@ -23,11 +23,20 @@
 .fw-schedule-date, .fw-schedule-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .fw-schedule-date button[aria-label] { padding-inline: 8px; }
 .fw-schedule-actions { margin-left: auto; }
+.fw-schedule-summary { display: flex; align-items: baseline; gap: 20px; color: var(--kd-muted); font-size: 12px; }
+.fw-schedule-summary b { margin-left: 3px; color: var(--kd-ink); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .fw-schedules > ul { display: grid; border-radius: var(--kd-radius-lg); background: var(--kd-surface); box-shadow: var(--kd-shadow-card); overflow: hidden; }
 .fw-schedules > ul > li { display: grid; grid-template-columns: 92px minmax(0, 1fr) auto auto; align-items: center; gap: 16px; padding: 14px 18px; border-top: 1px solid var(--kd-line); position: relative; }
 .fw-schedules > ul > li:first-child { border-top: 0; }
 .fw-schedules > ul > li::before { content: ""; position: absolute; left: 0; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--kd-accent); }
-.fw-schedules > ul > li.fw-schedule-off::before { background: var(--kd-track); }
+.fw-schedules > ul > li.fw-schedule-off::before,
+.fw-schedules > ul > li.fw-schedule-done::before { background: var(--kd-track); }
+.fw-schedules > ul > li.fw-schedule-live { background: var(--kd-accent-softer); }
+.fw-schedule-copy { min-width: 0; overflow-wrap: anywhere; }
+.fw-schedule-copy p span { color: var(--kd-accent-ink); }
+.fw-schedule-time, .fw-schedule-status { white-space: nowrap; }
+.fw-schedules .fw-row-actions { min-width: 154px; justify-content: flex-end; }
+.fw-import-row b, .fw-schedule-fields .fw-error { overflow-wrap: anywhere; }
 .fw-schedule-off .fw-schedule-copy, .fw-schedule-off .fw-schedule-time { opacity: .5; }
 .fw-schedule-time { display: grid; gap: 1px; }
 .fw-schedule-time time { font: 650 18px/1.1 var(--kd-numeric); font-variant-numeric: tabular-nums; letter-spacing: -.01em; }

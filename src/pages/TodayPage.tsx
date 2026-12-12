@@ -11,7 +11,7 @@ import { usePolledQuery } from "../hooks/usePolledQuery";
 import { queryFocusStatistics, type FocusStatistics } from "../focusStatisticsApi";
 import { CategoryBreakdown, Ranking, TargetDetail, appTarget, categoryColor, friendlyApplicationRows, friendlyExplorerTimeline, totalSeconds, useStats, type DetailTarget } from "../StatisticsPages";
 import { change, clockTime, compactDuration, hourLabel, numberFormat, percent } from "../format";
-import { scheduleStatus } from "../scheduleTime";
+import { carryIntoToday, scheduleRows } from "../scheduleTime";
 import { dateKey } from "../statisticsDates";
 import { chartColor, useTheme } from "../theme";
 import { TodayChart } from "./TodayChart";
@@ -92,21 +92,21 @@ function DayPlan({ items, session, now, open }: {
   if (!items.length) return <button className="today-blank today-add" onClick={open}>
     <Icon name="calendar" size={24}/>今天还没有日程<span>安排日程 <Icon name="chevronRight" size={14}/></span>
   </button>;
-  const events = items.map(item => ({ item, status: scheduleStatus(item, session, now) }));
-  const next = events.findIndex(({ status }) => status === "待开始");
-  const current = events.findIndex(({ status }) => ["进行中", "暂停中", "等待开始"].includes(status));
+  const events = scheduleRows(items, session, now);
+  const next = events.findIndex(row => row.next);
+  const current = events.findIndex(row => row.active);
   // Keep the active or next slot visible, even on days with a long history.
   const anchor = current >= 0 ? current : next >= 0 ? next : events.length;
   const start = Math.max(0, Math.min(anchor - 2, events.length - 4));
   return <div className="today-slots">
-    {events.slice(start, start + 4).map(({ item, status }, index) => {
+    {events.slice(start, start + 4).map(({ item, status, done }, index) => {
       const upcoming = current < 0 && start + index === next;
       const active = start + index === current;
-      const done = status === "已结束";
       const duration = `${item.durationMinutes} 分钟`;
-      const badge = upcoming ? "下一项" : done || status === "待开始" ? duration : status;
+      const badge = upcoming && status === "待开始" ? "下一项" : done && item.completedMs != null
+        ? compactDuration(item.completedMs) : done || status === "待开始" ? duration : status;
       return <button key={item.id} className={`today-slot ${active || upcoming ? "next" : done || status !== "待开始" ? "past" : ""}`}
-        onClick={open} title={`${item.start} ${item.label} · ${duration} · ${status}`}>
+        onClick={open} title={`${item.date} ${item.start} ${item.label} · 计划 ${duration} · ${status}`}>
         <i className="today-marker">{done && <Icon name="check" size={12} strokeWidth={2.6}/>}</i>
         <time>{item.start}</time><strong>{item.label}</strong><small>{badge}</small>
       </button>;
@@ -163,7 +163,7 @@ export function TodayPage({ dashboard, catalog, discoverApplications, rules, ope
   const insights = usePolledQuery<UsageInsights | null>(insightsQuery, () => null, poll);
   const focusQuery = useCallback(() => queryFocusStatistics(bounds), [bounds, session?.id, session?.completedAt]);
   const focusStats = usePolledQuery<FocusStatistics | null>(focusQuery, () => null, poll);
-  const scheduleQuery = useCallback(() => api.listSchedule(calendarDay), [calendarDay, session?.id]);
+  const scheduleQuery = useCallback(() => api.listScheduleWithPrevious(calendarDay), [calendarDay, session?.id]);
   const schedule = usePolledQuery(scheduleQuery, () => [], poll);
 
   useEffect(() => discoverApplications(stats.appUsage.map(appTarget)), [stats.appUsage, discoverApplications]);
@@ -217,7 +217,7 @@ export function TodayPage({ dashboard, catalog, discoverApplications, rules, ope
         </header>
         {schedule.error ? <Retry {...schedule}/> : schedule.state === "loading" && !schedule.data.length ?
           <div className="today-blank">正在读取日程…</div> :
-          <DayPlan items={schedule.data.filter(item => item.date === calendarDay)} session={session} now={dashboard.generatedAt} open={openSchedule}/>}
+          <DayPlan items={schedule.data.filter(item => item.date === calendarDay || (item.date < calendarDay && carryIntoToday(item, session, dashboard.generatedAt)))} session={session} now={dashboard.generatedAt} open={openSchedule}/>}
         <footer className="today-foot">
           <span><Icon name="focus" size={16}/>今日专注 <b>{range ? range.milliseconds ? compactDuration(range.milliseconds) : "0分钟" : "—"}</b></span>
           {focusStats.error ? <Retry {...focusStats}/> : <span>完成 {range?.completedCount ?? "—"} 轮</span>}

@@ -42,6 +42,8 @@ AGENTS.md
 /tests/*
 !/tests/website_extension_unit.cjs
 !/tests/focus_clock.test.mjs
+!/tests/schedule_editor.test.mjs
+!/tests/schedule_status.test.mjs
 /Kedu.zip
 *.sqlite*
 *.db

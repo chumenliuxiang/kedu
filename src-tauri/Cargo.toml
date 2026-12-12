@@ -1,6 +1,6 @@
 [package]
 name = "kedu"
-version = "0.6.3"
+version = "0.6.5"
 description = "Local-first Windows activity tracker and focus guard"
 authors = ["Kedu contributors"]
 edition = "2021"
@@ -30,6 +30,7 @@ rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_Media_Audio",
   "Win32_Storage_FileSystem",
   "Win32_System_SystemInformation",
   "Win32_System_Diagnostics_Debug",

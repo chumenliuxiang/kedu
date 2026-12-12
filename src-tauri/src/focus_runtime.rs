@@ -8,68 +8,91 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::{
-    domain::{FocusNotification, RestrictionCause, RestrictionNotice, ScheduleNotification},
+    alert_sound::{self, Cue},
+    domain::{FocusNotification, RestrictionCause, RestrictionNotice},
     focus_guard::{self, Block},
     platform, show_main_window,
     storage::Storage,
     AppState,
 };
 
-fn merge_coincident_alerts(
-    schedule: &mut [ScheduleNotification],
-    focus: Vec<FocusNotification>,
-) -> Vec<FocusNotification> {
-    focus
-        .into_iter()
-        .filter_map(|event| {
-            if event.stage == "learning_completed" {
-                if let Some(scheduled) = schedule.iter_mut().find(|s| {
-                    s.stage == "schedule_end"
-                        && s.session_id == Some(event.session_id)
-                        && (s.occurred_at - event.occurred_at).abs() <= 1_000
-                }) {
-                    scheduled.notifications_enabled |= event.notifications_enabled;
-                    scheduled.sound_enabled |= event.sound_enabled;
-                    return None;
-                }
+/// A hand-off can complete the previous round and begin the next in the
+/// same tick. Respect each channel independently, with one cue per transition.
+fn transition_cue(events: &[FocusNotification]) -> Option<Cue> {
+    let mut start = false;
+    let mut end = false;
+    for event in events.iter().filter(|event| event.sound_enabled) {
+        match event.stage.as_str() {
+            "schedule_start" => start = true,
+            "schedule_end" | "learning_completed" | "rest_completed" => end = true,
+            _ => {}
+        }
+    }
+    match (start, end) {
+        (true, true) => Some(Cue::Transition),
+        (true, false) => Some(Cue::Start),
+        (false, true) => Some(Cue::End),
+        _ => None,
+    }
+}
+
+fn deliver_alerts(app: &AppHandle, events: &[FocusNotification]) {
+    if let Some(cue) = transition_cue(events) {
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = alert_sound::play(cue) {
+                eprintln!("focus sound failed: {error}");
             }
-            Some(event)
-        })
-        .collect()
+        });
+    }
+    // Silent toasts: neither a muted nor a rejected system notification
+    // should suppress the app cue. Never request a second sound from Windows.
+    let mut notices = events.iter().filter(|event| event.notifications_enabled);
+    let Some(first) = notices.next() else {
+        return;
+    };
+    let (title, body) = if let Some(next) = notices.find(|ev| ev.stage == "schedule_start") {
+        (
+            "日程衔接",
+            format!("「{}」已结束，开始「{}」", first.label, next.label),
+        )
+    } else {
+        let title = match first.stage.as_str() {
+            "schedule_start" => "日程开始",
+            "schedule_end" => "日程结束",
+            "learning_completed" => "专注完成",
+            "rest_completed" => "休息结束",
+            _ => return,
+        };
+        (title, first.label.clone())
+    };
+    if let Err(error) = app.notification().builder().title(title).body(body).show() {
+        eprintln!("focus notification failed: {error}");
+    }
 }
 
 #[cfg(test)]
 mod alert_tests {
     use super::*;
     #[test]
-    fn coincident_alerts_combine_independent_sound_and_notification_channels() {
-        for (schedule_notification, schedule_sound, focus_notification, focus_sound) in [
-            (true, false, false, true),
-            (false, true, true, false),
-            (true, true, true, true),
+    fn handoff_plays_exactly_one_cue_and_respects_each_sound_switch() {
+        for (start, end, expected) in [
+            (true, true, Some(Cue::Transition)),
+            (true, false, Some(Cue::Start)),
+            (false, true, Some(Cue::End)),
+            (false, false, None),
         ] {
-            let mut schedule = vec![ScheduleNotification {
-                session_id: Some(3),
-                stage: "schedule_end",
-                label: "A".into(),
-                occurred_at: 1000,
-                notifications_enabled: schedule_notification,
-                sound_enabled: schedule_sound,
-            }];
-            let focus = vec![FocusNotification {
-                session_id: 3,
-                stage: "learning_completed".into(),
-                label: "A".into(),
-                occurred_at: 1000,
-                notifications_enabled: focus_notification,
-                sound_enabled: focus_sound,
-            }];
-            assert!(merge_coincident_alerts(&mut schedule, focus).is_empty());
+            let alert = |stage: &str, sound_enabled| FocusNotification {
+                session_id: 1,
+                stage: stage.into(),
+                label: "test".into(),
+                occurred_at: 123,
+                sound_enabled,
+                notifications_enabled: !sound_enabled,
+            };
             assert_eq!(
-                schedule[0].notifications_enabled,
-                schedule_notification || focus_notification
+                transition_cue(&[alert("schedule_end", end), alert("schedule_start", start)]),
+                expected
             );
-            assert_eq!(schedule[0].sound_enabled, schedule_sound || focus_sound);
         }
     }
 }
@@ -159,7 +182,6 @@ pub fn start(storage: Storage, app: AppHandle, test_mode: bool) {
         // Reconcile time spent asleep/exited, then discard already elapsed alerts.
         let initial = storage.latest_focus().ok().flatten();
         let _ = storage.take_focus_notifications(chrono::Utc::now().timestamp_millis());
-        let _ = storage.take_schedule_notifications(chrono::Utc::now().timestamp_millis());
         let mut phase = initial.map(|session| (session.id, session.status));
         let mut last_tick = Instant::now() - Duration::from_secs(1);
         let mut next_check = Instant::now();
@@ -207,57 +229,10 @@ pub fn start(storage: Storage, app: AppHandle, test_mode: bool) {
                     }
                     Err(error) => eprintln!("focus clock failed: {error}"),
                 }
-                let mut schedule_events = match storage.take_schedule_notifications(now) {
-                    Ok(events) => events,
-                    Err(error) => {
-                        eprintln!("schedule notification failed: {error}");
-                        Vec::new()
-                    }
-                };
-                let focus_events = match storage.take_focus_notifications(now) {
-                    Ok(events) => merge_coincident_alerts(&mut schedule_events, events),
-                    Err(error) => {
-                        eprintln!("focus notification failed: {error}");
-                        Vec::new()
-                    }
-                };
-                if !test_mode {
-                    for event in &schedule_events {
-                        let title = if event.stage == "schedule_start" {
-                            "日程开始"
-                        } else {
-                            "日程结束"
-                        };
-                        if event.notifications_enabled {
-                            let mut notification =
-                                app.notification().builder().title(title).body(&event.label);
-                            if event.sound_enabled {
-                                notification = notification.sound("Default");
-                            }
-                            let _ = notification.show();
-                        } else if event.sound_enabled {
-                            platform::play_focus_completion_sound();
-                        }
-                    }
-                    for event in focus_events {
-                        let title = if event.stage == "learning_completed" {
-                            "专注完成"
-                        } else {
-                            "休息结束"
-                        };
-                        if event.notifications_enabled {
-                            let mut notification =
-                                app.notification().builder().title(title).body(event.label);
-                            // On Windows the plugin omits the toast audio when
-                            // sound is absent. Do not play a second separate sound.
-                            if event.sound_enabled {
-                                notification = notification.sound("Default");
-                            }
-                            let _ = notification.show();
-                        } else if event.sound_enabled {
-                            platform::play_focus_completion_sound();
-                        }
-                    }
+                match storage.take_focus_notifications(now) {
+                    Ok(events) if !test_mode => deliver_alerts(&app, &events),
+                    Ok(_) => {}
+                    Err(error) => eprintln!("focus notification failed: {error}"),
                 }
             }
             if (!test_mode || test_target.is_some())

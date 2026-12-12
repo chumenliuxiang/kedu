@@ -2371,15 +2371,69 @@ impl Storage {
     }
 
     pub fn set_schedule_day_enabled(&self, date: String, enabled: bool) -> Result<(), String> {
+        self.set_schedule_day_enabled_at(date, enabled, Local::now())
+    }
+
+    fn set_schedule_day_enabled_at(
+        &self,
+        date: String,
+        enabled: bool,
+        now: chrono::DateTime<Local>,
+    ) -> Result<(), String> {
         let date = parse_schedule_date(&date)?.to_string();
+        let minute = now.hour() * 60 + now.minute();
         self.connection()?
             .execute(
                 "UPDATE scheduled_focus SET enabled = ?1
-                 WHERE date = ?2 AND started_focus_id IS NULL",
-                params![enabled as i64, date],
+                 WHERE date = ?2 AND started_focus_id IS NULL
+                   AND (date > ?3 OR (date = ?3 AND start_minute + duration_minutes > ?4))",
+                params![enabled as i64, date, now.date_naive().to_string(), minute],
             )
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    // Poll only the single live row via idx_focus_one_live. The runtime, not
+    // this read-only query, advances sessions and updates planned_end on resume.
+    pub(crate) fn countdown_warning(&self, now: i64) -> Result<Option<(i64, String, i64)>, String> {
+        let connection = self.connection()?;
+        let current = connection
+            .query_row(
+                "SELECT id,label,planned_end,duration_ms FROM focus_sessions
+                 WHERE phase IN ('focusing','away','resting') AND phase='focusing'
+                   AND timer_kind='countdown' AND planned_end BETWEEN ?1 AND ?2",
+                params![now, now + 300_000],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((id, label, end, duration)) = current else {
+            return Ok(None);
+        };
+        let Some(lead) = crate::warning_lead(end - now, Some(duration)) else {
+            return Ok(None);
+        };
+        let scheduled: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM scheduled_focus WHERE started_focus_id=?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let preferences = self.focus_preferences()?;
+        let enabled = if scheduled {
+            preferences.schedule_end_notifications_enabled
+        } else {
+            preferences.notifications_enabled
+        };
+        Ok(enabled.then_some((id, label, lead)))
     }
 
     pub fn upcoming_schedule_warnings(&self) -> Result<Vec<(i64, String, i64)>, String> {
@@ -2554,9 +2608,11 @@ fn check_schedule_overlap(
 fn read_schedule(connection: &Connection, date: &str) -> Result<Vec<ScheduleItem>, String> {
     let mut statement = connection
         .prepare(
-            "SELECT id, date, source_name, label, start_minute, duration_minutes,
-                    mode, enabled, started_focus_id, task_id
-             FROM scheduled_focus WHERE date = ?1 ORDER BY start_minute, id",
+            "SELECT f.id, f.date, f.source_name, f.label, f.start_minute, f.duration_minutes,
+                    f.mode, f.enabled, f.started_focus_id, f.task_id,
+                    CASE WHEN s.completed_at IS NOT NULL THEN s.elapsed_ms END, s.completion_reason
+             FROM scheduled_focus f LEFT JOIN focus_sessions s ON s.id = f.started_focus_id
+             WHERE f.date = ?1 ORDER BY f.start_minute, f.id",
         )
         .map_err(|error| error.to_string())?;
     let items = statement
@@ -2575,6 +2631,8 @@ fn read_schedule(connection: &Connection, date: &str) -> Result<Vec<ScheduleItem
                 started: started_focus_id.is_some(),
                 started_focus_id,
                 task_id: row.get(9)?,
+                completed_ms: row.get(10)?,
+                completion_reason: row.get(11)?,
             })
         })
         .map_err(|error| error.to_string())?
@@ -2922,12 +2980,33 @@ mod tests {
 
         assert!(storage.set_schedule_item_enabled(saved.id, false).is_err());
         storage
-            .set_schedule_day_enabled(date.into(), false)
+            .set_schedule_day_enabled_at(
+                date.into(),
+                false,
+                Local.timestamp_millis_opt(timestamp).unwrap(),
+            )
             .unwrap();
         let items = storage.list_schedule(date.into()).unwrap();
         assert_eq!(items[1].label, "后续");
         assert!(items[0].enabled);
         assert!(!items[1].enabled);
+    }
+
+    #[test]
+    fn bulk_toggles_leave_expired_slots_untouched() {
+        let storage = temporary_storage("schedule-bulk-expired");
+        let date = "2026-03-02";
+        let now = Local.with_ymd_and_hms(2026, 3, 2, 9, 15, 0).unwrap();
+        for (label, at) in [("错过", "09:00"), ("刚到", "09:15"), ("稍后", "10:00")] {
+            storage
+                .save_schedule_item(None, date.into(), schedule_item(label, at, 15))
+                .unwrap();
+        }
+        storage
+            .set_schedule_day_enabled_at(date.into(), false, now)
+            .unwrap();
+        let items = storage.list_schedule(date.into()).unwrap();
+        assert!(items[0].enabled && !items[1].enabled && !items[2].enabled);
     }
 
     #[test]
@@ -3613,6 +3692,48 @@ mod tests {
         let focus = storage.activate_due_schedule().unwrap().unwrap();
         assert_eq!(focus.label, "到点专注");
         assert!(storage.list_schedule(date).unwrap()[0].started);
+    }
+
+    #[test]
+    fn countdown_warning_uses_live_phase_and_correct_notification_preference() {
+        let storage = temporary_storage("countdown-warning");
+        let focus = storage
+            .start_focus("学习".into(), 10, "normal".into())
+            .unwrap();
+        let at = focus.planned_end - 59_000;
+        let mut preferences = storage.focus_preferences().unwrap();
+        preferences.notifications_enabled = false;
+        storage.save_focus_preferences(preferences.clone()).unwrap();
+        assert!(storage.countdown_warning(at).unwrap().is_none());
+        preferences.notifications_enabled = true;
+        preferences.schedule_end_notifications_enabled = false;
+        storage.save_focus_preferences(preferences.clone()).unwrap();
+        assert_eq!(
+            storage.countdown_warning(at).unwrap(),
+            Some((focus.id, focus.label.clone(), 1))
+        );
+        storage
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO scheduled_focus
+                 (date,label,start_minute,duration_minutes,mode,started_focus_id)
+                 VALUES ('2026-01-01','学习',540,10,'normal',?1)",
+                [focus.id],
+            )
+            .unwrap();
+        assert!(storage.countdown_warning(at).unwrap().is_none());
+        preferences.schedule_end_notifications_enabled = true;
+        preferences.notifications_enabled = false;
+        storage.save_focus_preferences(preferences).unwrap();
+        assert_eq!(
+            storage
+                .countdown_warning(focus.planned_end - 300_000)
+                .unwrap(),
+            Some((focus.id, focus.label, 5))
+        );
+        storage.pause_focus(focus.id).unwrap();
+        assert!(storage.countdown_warning(at).unwrap().is_none());
     }
 
     #[test]

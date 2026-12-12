@@ -1,3 +1,4 @@
+mod alert_sound;
 mod app_identity;
 #[cfg(windows)]
 mod app_updates;
@@ -121,6 +122,16 @@ fn show_main_window(app: &AppHandle) {
     });
 }
 
+// Allow two five-second collector ticks to cross a threshold. Never replay an
+// earlier warning on startup or for a session that began inside that window.
+fn warning_lead(remaining_ms: i64, duration_ms: Option<i64>) -> Option<i64> {
+    [5, 1].into_iter().find(|&minutes| {
+        let lead = minutes * 60_000;
+        (lead - 10_000..=lead).contains(&remaining_ms)
+            && duration_ms.is_none_or(|duration| duration > lead + 10_000)
+    })
+}
+
 fn start_activity_tracker(
     storage: Storage,
     app: AppHandle,
@@ -133,46 +144,45 @@ fn start_activity_tracker(
         let mut reminded_schedules = HashSet::new();
         loop {
             let _ = storage.apply_pending_rule_changes();
-            if let Ok(warnings) = storage.upcoming_schedule_warnings() {
-                for (schedule_id, label, remaining) in warnings {
-                    let threshold = if remaining <= 60 { 60 } else { 300 };
-                    if !test_mode && reminded_schedules.insert(format!("{schedule_id}-{threshold}"))
-                    {
+            if !test_mode {
+                let now = chrono::Utc::now();
+                // Schedule starts are minute-aligned, even across midnight.
+                if now.timestamp().rem_euclid(60) <= 10 {
+                    let minute = now.timestamp().div_euclid(60);
+                    reminded_schedules.retain(|&(_, at)| at == minute);
+                    if let Ok(warnings) = storage.upcoming_schedule_warnings() {
+                        for (id, label, remaining) in warnings {
+                            let Some(lead) = warning_lead(remaining * 1000, None) else {
+                                continue;
+                            };
+                            if !reminded_schedules.contains(&(id, minute))
+                                && storage
+                                    .focus_preferences()
+                                    .is_ok_and(|p| p.schedule_start_notifications_enabled)
+                            {
+                                reminded_schedules.insert((id, minute));
+                                let _ = app
+                                    .notification()
+                                    .builder()
+                                    .title("日程即将开始")
+                                    .body(format!("“{label}”将在约 {lead} 分钟后开始"))
+                                    .show();
+                            }
+                        }
+                    }
+                }
+                if let Ok(Some((id, label, lead))) =
+                    storage.countdown_warning(chrono::Utc::now().timestamp_millis())
+                {
+                    reminded_focus.retain(|&(session, _)| session == id);
+                    if reminded_focus.insert((id, lead)) {
                         let _ = app
                             .notification()
                             .builder()
-                            .title("专注即将开始")
-                            .body(format!(
-                                "“{label}”将在约 {} 分钟后开始，请准备收尾",
-                                threshold / 60
-                            ))
+                            .title("专注即将结束")
+                            .body(format!("“{label}”还剩约 {lead} 分钟"))
                             .show();
                     }
-                }
-            }
-            if let Ok(Some(focus)) = storage.active_focus().map(|focus| {
-                focus.filter(|focus| focus.status == "focusing" && focus.timer_kind == "countdown")
-            }) {
-                let remaining = focus
-                    .planned_end
-                    .saturating_sub(chrono::Utc::now().timestamp_millis())
-                    / 1000;
-                let threshold = if (1..=60).contains(&remaining) {
-                    Some(60)
-                } else if (61..=300).contains(&remaining) {
-                    Some(300)
-                } else {
-                    None
-                };
-                if let Some(threshold) = threshold.filter(|threshold| {
-                    !test_mode && reminded_focus.insert(format!("{}-{threshold}", focus.id))
-                }) {
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title("专注即将结束")
-                        .body(format!("“{}”还剩约 {} 分钟", focus.label, threshold / 60))
-                        .show();
                 }
             }
             let idle_threshold = storage
@@ -429,6 +439,7 @@ pub fn run() {
             commands::pick_application_executable,
             focus_commands::get_focus_workspace,
             focus_commands::get_focus_preferences,
+            focus_commands::preview_schedule_sound,
             focus_commands::save_focus_preferences,
             focus_statistics_commands::query_focus_statistics,
             focus_statistics_commands::list_focus_records,
@@ -496,4 +507,28 @@ pub fn run() {
             api.prevent_exit();
         }
     });
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::warning_lead;
+
+    #[test]
+    fn only_recent_threshold_crossings_trigger_warnings() {
+        assert_eq!(warning_lead(300_000, None), Some(5));
+        assert_eq!(warning_lead(294_000, None), Some(5));
+        assert_eq!(warning_lead(120_000, None), None);
+        assert_eq!(warning_lead(60_001, None), None);
+        assert_eq!(warning_lead(57_000, None), Some(1));
+        assert_eq!(warning_lead(45_000, None), None);
+    }
+
+    #[test]
+    fn short_or_delayed_countdowns_do_not_warn_as_they_start() {
+        assert_eq!(warning_lead(55_000, Some(55_000)), None);
+        assert_eq!(warning_lead(58_000, Some(60_000)), None);
+        assert_eq!(warning_lead(299_000, Some(300_000)), None);
+        assert_eq!(warning_lead(59_000, Some(120_000)), Some(1));
+        assert_eq!(warning_lead(296_000, Some(1_500_000)), Some(5));
+    }
 }

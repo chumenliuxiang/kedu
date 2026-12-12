@@ -37,11 +37,33 @@ export function scheduleStatus(item: ScheduleItem, session: FocusState | null, n
       if (session.status === "focusing") return "进行中";
       if (session.status === "away") return "暂停中";
     }
-    return "已结束";
+    return item.completionReason === "manual" ? "提前完成" : "已结束";
   }
   if (!item.enabled) return "已关闭";
   const times = scheduleLocalBounds(item);
   if (!times) return "时间无效";
   if (now >= times.end) return "已错过";
-  return now >= times.start ? "等待开始" : "待开始";
+  if (now < times.start) return "待开始";
+  return session?.status === "focusing" || session?.status === "away" ? "等待上一轮" : "即将开始";
+}
+
+export function scheduleRows(items: ScheduleItem[], session: FocusState | null, now: number) {
+  const rows = items.map(item => ({ item, status: scheduleStatus(item, session, now) }));
+  const next = rows.find(row => ["待开始", "等待上一轮", "即将开始"].includes(row.status));
+  return rows.map(row => ({
+    ...row,
+    active: row.status === "进行中" || row.status === "暂停中",
+    done: row.status === "已结束" || row.status === "提前完成",
+    next: row === next,
+    canToggle: !row.item.started && (scheduleLocalBounds(row.item)?.end ?? 0) > now,
+  }));
+}
+
+// Include an overnight slot in today's view until it finishes. It still
+// belongs to the original date for bulk changes and imports.
+export function carryIntoToday(item: ScheduleItem, session: FocusState | null, now: number) {
+  if (item.started) return item.startedFocusId === session?.id &&
+    (session?.status === "focusing" || session?.status === "away");
+  const range = scheduleLocalBounds(item);
+  return !!(item.enabled && range && range.start <= now && now < range.end);
 }

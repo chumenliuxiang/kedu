@@ -235,15 +235,6 @@ pub struct FocusNotification {
     pub sound_enabled: bool,
 }
 
-pub struct ScheduleNotification {
-    pub session_id: Option<i64>,
-    pub stage: &'static str,
-    pub label: String,
-    pub occurred_at: i64,
-    pub notifications_enabled: bool,
-    pub sound_enabled: bool,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Dashboard {
@@ -396,6 +387,8 @@ pub struct ScheduleItem {
     pub enabled: bool,
     pub started: bool,
     pub started_focus_id: Option<i64>,
+    pub completed_ms: Option<i64>,
+    pub completion_reason: Option<String>,
     pub task_id: Option<i64>,
 }
 

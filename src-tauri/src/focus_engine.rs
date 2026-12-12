@@ -3,8 +3,7 @@
 use super::*;
 use crate::domain::{
     FocusAppearance, FocusNotification, FocusPreferences, FocusTask, FocusTaskInput,
-    FocusWhitelistEntry, FocusWhitelistInput, FocusWorkspace, MiniStatus, ScheduleNotification,
-    UpcomingSchedule,
+    FocusWhitelistEntry, FocusWhitelistInput, FocusWorkspace, MiniStatus, UpcomingSchedule,
 };
 use rusqlite::{Row, Transaction, TransactionBehavior};
 
@@ -695,36 +694,37 @@ mod tests {
             )
             .unwrap();
         assert!(storage
-            .take_schedule_notifications(start - 1)
+            .take_focus_notifications(start - 1)
             .unwrap()
             .is_empty());
-        let events = storage.take_schedule_notifications(start).unwrap();
+        assert!(storage.tick_focus_schedule(start).unwrap().1);
+        let events = storage.take_focus_notifications(start).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].stage, "schedule_start");
         assert!(storage
-            .take_schedule_notifications(start + 1)
+            .take_focus_notifications(start + 1)
             .unwrap()
             .is_empty());
         let reopened = Storage::new(storage.path.clone()).unwrap();
         assert!(reopened
-            .take_schedule_notifications(start + 2)
+            .take_focus_notifications(start + 2)
             .unwrap()
             .is_empty());
         let end = start + 60 * 60_000;
-        let events = reopened.take_schedule_notifications(end).unwrap();
+        let events = reopened.take_focus_notifications(end).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].stage, "schedule_end");
         assert!(reopened
-            .take_schedule_notifications(end + 1)
+            .take_focus_notifications(end + 1)
             .unwrap()
             .is_empty());
-        reopened.set_schedule_item_enabled(item.id, false).unwrap();
+        assert!(reopened.set_schedule_item_enabled(item.id, false).is_err());
         assert!(reopened
-            .take_schedule_notifications(end + 2)
+            .take_focus_notifications(end + 2)
             .unwrap()
             .is_empty());
         assert!(reopened
-            .take_schedule_notifications(end + 20_000)
+            .take_focus_notifications(end + 20_000)
             .unwrap()
             .is_empty());
     }
@@ -760,19 +760,36 @@ mod tests {
                 ..FocusPreferences::default()
             })
             .unwrap();
-        let events = storage.take_schedule_notifications(start).unwrap();
+        assert!(storage.tick_focus_schedule(start).unwrap().1);
+        let events = storage.take_focus_notifications(start).unwrap();
         assert_eq!(events.len(), 1);
         assert!(!events[0].notifications_enabled);
         assert!(events[0].sound_enabled);
-        let events = storage
-            .take_schedule_notifications(start + 3_600_000)
-            .unwrap();
+        let events = storage.take_focus_notifications(start + 3_600_000).unwrap();
         assert_eq!(events.len(), 1);
         assert!(events[0].notifications_enabled);
         assert!(!events[0].sound_enabled);
-        storage.set_schedule_item_enabled(item.id, false).unwrap();
+        let next_day = day.succ_opt().unwrap().to_string();
+        let disabled = storage
+            .save_schedule_item(
+                None,
+                next_day.clone(),
+                ScheduleImportItem {
+                    label: item.label,
+                    start: item.start,
+                    duration_minutes: 60,
+                    mode: item.mode,
+                    task_id: None,
+                },
+            )
+            .unwrap();
+        storage
+            .set_schedule_item_enabled(disabled.id, false)
+            .unwrap();
+        let next_start = scheduled_start(&next_day, 9 * 60).unwrap().unwrap();
+        assert!(!storage.tick_focus_schedule(next_start).unwrap().1);
         assert!(storage
-            .take_schedule_notifications(start)
+            .take_focus_notifications(next_start)
             .unwrap()
             .is_empty());
     }
@@ -843,6 +860,93 @@ mod tests {
         let resumed = storage.mini_status_at(paused_at + 2_000).unwrap();
         assert!(resumed.scheduled);
         assert_eq!(resumed.session.unwrap().planned_end, start + 3_602_000);
+    }
+
+    #[test]
+    fn schedule_alerts_follow_real_start_and_completion_even_when_plans_change() {
+        let storage = store("schedule-live-alerts");
+        let date = "2026-05-01";
+        let start = scheduled_start(date, 9 * 60).unwrap().unwrap();
+        let end = start + 600_000;
+        let other = task(&storage, "countup", 25, "normal");
+        let busy = storage.start_task_at(other.id, start - 30_000).unwrap();
+        storage
+            .save_schedule_item(
+                None,
+                date.into(),
+                ScheduleImportItem {
+                    label: "顺延".into(),
+                    start: "09:00".into(),
+                    duration_minutes: 10,
+                    mode: "normal".into(),
+                    task_id: None,
+                },
+            )
+            .unwrap();
+        assert!(!storage.tick_focus_schedule(start).unwrap().1);
+        assert!(storage.take_focus_notifications(start).unwrap().is_empty());
+        storage
+            .focus_action_at(busy.id, "complete", start + 90_000)
+            .unwrap();
+        let late = storage
+            .activate_due_schedule_at(start + 90_000)
+            .unwrap()
+            .unwrap();
+        let events = storage.take_focus_notifications(start + 90_001).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].stage, "schedule_start");
+        assert_eq!(events[1].session_id, late.id);
+        assert_eq!(late.planned_end, end);
+        storage
+            .focus_action_at(late.id, "pause", start + 120_000)
+            .unwrap();
+        storage
+            .focus_action_at(late.id, "resume", start + 180_000)
+            .unwrap();
+        assert!(storage.take_focus_notifications(end).unwrap().is_empty());
+        let events = storage.take_focus_notifications(end + 60_100).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, "schedule_end");
+        assert_eq!(events[0].occurred_at, end + 60_000);
+    }
+
+    #[test]
+    fn early_schedule_finish_does_not_ring_again_at_planned_end() {
+        let storage = store("schedule-early-end");
+        let date = "2026-05-01";
+        let t = scheduled_start(date, 9 * 60).unwrap().unwrap();
+        storage
+            .save_schedule_item(
+                None,
+                date.into(),
+                ScheduleImportItem {
+                    label: "提前完成".into(),
+                    start: "09:00".into(),
+                    duration_minutes: 1,
+                    mode: "normal".into(),
+                    task_id: None,
+                },
+            )
+            .unwrap();
+        let session = storage
+            .activate_due_schedule_at(t + 20_000)
+            .unwrap()
+            .unwrap();
+        let alerts = storage.take_focus_notifications(t + 21_000).unwrap();
+        assert_eq!(alerts[0].stage, "schedule_start");
+        storage
+            .focus_action_at(session.id, "complete", t + 30_000)
+            .unwrap();
+        let alerts = storage.take_focus_notifications(t + 30_001).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].stage, "schedule_end");
+        assert!(storage
+            .take_focus_notifications(t + 60_000)
+            .unwrap()
+            .is_empty());
+        let item = storage.list_schedule(date.into()).unwrap().remove(0);
+        assert_eq!(item.completed_ms, Some(10_000));
+        assert_eq!(item.completion_reason.as_deref(), Some("manual"));
     }
 
     #[test]
@@ -2155,111 +2259,66 @@ impl Storage {
             .map_err(|e| e.to_string())?;
         latest(&tx, now)?;
         let preferences = read_preferences(&tx)?;
-        let events = {
-            let mut stmt=tx.prepare("SELECT e.session_id,e.stage,s.label,e.occurred_at FROM focus_events e
-                JOIN focus_sessions s ON s.id=e.session_id WHERE e.consumed=0 AND e.occurred_at BETWEEN ?1 AND ?2
-                ORDER BY e.occurred_at").map_err(|e|e.to_string())?;
+        // A scheduled session has one real start and one learning completion.
+        // Consume both via the same queue as manual sessions, so a pause, an
+        // early finish or a delayed hand-off cannot leave a stray clock alert.
+        let mut events = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT e.session_id,e.stage,s.label,e.occurred_at,
+                    (SELECT id FROM scheduled_focus WHERE started_focus_id=e.session_id LIMIT 1)
+                 FROM focus_events e JOIN focus_sessions s ON s.id=e.session_id
+                 WHERE e.consumed=0 AND e.occurred_at BETWEEN ?1 AND ?2
+                 ORDER BY e.occurred_at,e.session_id",
+                )
+                .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![now - 10_000, now], |r| {
-                    Ok(FocusNotification {
-                        session_id: r.get(0)?,
-                        stage: r.get(1)?,
-                        label: r.get(2)?,
-                        occurred_at: r.get(3)?,
-                        notifications_enabled: preferences.notifications_enabled,
-                        sound_enabled: preferences.sound_enabled,
-                    })
+                    Ok((
+                        r.get::<_, Option<i64>>(4)?,
+                        FocusNotification {
+                            session_id: r.get(0)?,
+                            stage: r.get(1)?,
+                            label: r.get(2)?,
+                            occurred_at: r.get(3)?,
+                            notifications_enabled: preferences.notifications_enabled,
+                            sound_enabled: preferences.sound_enabled,
+                        },
+                    ))
                 })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            rows
-        };
+            for row in rows {
+                let (schedule_id, mut event) = row.map_err(|e| e.to_string())?;
+                if let Some(id) = schedule_id {
+                    match event.stage.as_str() {
+                        "schedule_start" => {
+                            event.notifications_enabled =
+                                preferences.schedule_start_notifications_enabled;
+                            event.sound_enabled = preferences.schedule_start_sound_enabled;
+                        }
+                        "learning_completed" => {
+                            event.stage = "schedule_end".into();
+                            event.notifications_enabled =
+                                preferences.schedule_end_notifications_enabled;
+                            event.sound_enabled = preferences.schedule_end_sound_enabled;
+                        }
+                        _ => {
+                            events.push(event);
+                            continue;
+                        }
+                    }
+                    tx.execute("INSERT OR IGNORE INTO schedule_alert_events(schedule_id,stage,occurred_at) VALUES(?1,?2,?3)",
+                        params![id,event.stage,event.occurred_at]).map_err(|e|e.to_string())?;
+                }
+                events.push(event);
+            }
+        }
         tx.execute(
             "UPDATE focus_events SET consumed=1 WHERE consumed=0 AND occurred_at<=?1",
             params![now],
         )
         .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(events)
-    }
-
-    /// Consume only recent scheduled boundaries, once per schedule, stage and
-    /// timestamp. Older boundaries are intentionally not replayed after sleep.
-    pub fn take_schedule_notifications(
-        &self,
-        now: i64,
-    ) -> Result<Vec<ScheduleNotification>, String> {
-        let local = Utc
-            .timestamp_millis_opt(now)
-            .single()
-            .ok_or("无效时间")?
-            .with_timezone(&Local);
-        let today = local.date_naive();
-        let dates = [
-            today.format("%Y-%m-%d").to_string(),
-            (today - chrono::Duration::days(1))
-                .format("%Y-%m-%d")
-                .to_string(),
-        ];
-        let mut conn = self.connection()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        let preferences = read_preferences(&tx)?;
-        let rows = {
-            let mut stmt = tx.prepare("SELECT id,date,label,start_minute,duration_minutes,started_focus_id FROM scheduled_focus WHERE enabled=1 AND date IN (?1,?2)").map_err(|e| e.to_string())?;
-            let result = stmt
-                .query_map(params![dates[0], dates[1]], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, Option<i64>>(5)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            result
-        };
-        let mut events = Vec::new();
-        for (id, date, label, minute, duration, session_id) in rows {
-            let Some(start) = scheduled_start(&date, minute)? else {
-                continue;
-            };
-            for (stage, occurred_at, notifications_enabled, sound_enabled) in [
-                (
-                    "schedule_start",
-                    start,
-                    preferences.schedule_start_notifications_enabled,
-                    preferences.schedule_start_sound_enabled,
-                ),
-                (
-                    "schedule_end",
-                    start + duration * 60_000,
-                    preferences.schedule_end_notifications_enabled,
-                    preferences.schedule_end_sound_enabled,
-                ),
-            ] {
-                if occurred_at > now || occurred_at < now - 10_000 {
-                    continue;
-                }
-                let inserted = tx.execute("INSERT OR IGNORE INTO schedule_alert_events(schedule_id,stage,occurred_at) VALUES(?1,?2,?3)", params![id,stage,occurred_at]).map_err(|e| e.to_string())?;
-                if inserted != 0 && (notifications_enabled || sound_enabled) {
-                    events.push(ScheduleNotification {
-                        session_id,
-                        stage,
-                        label: label.clone(),
-                        occurred_at,
-                        notifications_enabled,
-                        sound_enabled,
-                    });
-                }
-            }
-        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(events)
     }
@@ -2433,6 +2492,11 @@ impl Storage {
                 tx.execute(
                     "UPDATE scheduled_focus SET started_focus_id=?2 WHERE id=?1",
                     params![due.id, started.id],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.execute(
+                    "INSERT INTO focus_events(session_id,stage,occurred_at) VALUES(?1,'schedule_start',?2)",
+                    params![started.id, now],
                 )
                 .map_err(|error| error.to_string())?;
                 session = Some(started.state(now));

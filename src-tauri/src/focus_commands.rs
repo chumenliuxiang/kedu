@@ -42,6 +42,17 @@ pub async fn get_focus_workspace(state: State<'_, AppState>) -> Result<FocusWork
 }
 
 #[tauri::command]
+pub async fn preview_schedule_sound(stage: String) -> Result<(), String> {
+    use crate::alert_sound::{play, Cue};
+    let cue = match stage.as_str() {
+        "start" => Cue::Start,
+        "end" => Cue::End,
+        _ => return Err("未知日程提示音".into()),
+    };
+    blocking(move || play(cue)).await
+}
+
+#[tauri::command]
 pub async fn get_focus_preferences(state: State<'_, AppState>) -> Result<FocusPreferences, String> {
     let storage = state.storage.clone();
     blocking(move || storage.focus_preferences()).await
