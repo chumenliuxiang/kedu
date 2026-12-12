@@ -185,8 +185,9 @@ pub fn start(storage: Storage, app: AppHandle, test_mode: bool) {
             let mut phase_changed = false;
             if last_tick.elapsed() >= Duration::from_secs(1) {
                 last_tick = Instant::now();
-                match storage.latest_focus() {
-                    Ok(current) => {
+                let now = chrono::Utc::now().timestamp_millis();
+                match storage.tick_focus_schedule(now) {
+                    Ok((current, started_schedule)) => {
                         let next = current
                             .as_ref()
                             .map(|session| (session.id, session.status.clone()));
@@ -196,12 +197,16 @@ pub fn start(storage: Storage, app: AppHandle, test_mode: bool) {
                             if phase.as_ref().is_none_or(|(_, state)| state != "focusing") {
                                 focus_guard::reset_grace();
                             }
-                            let _ = app.emit("focus-updated", current);
+                            let event = if started_schedule {
+                                "focus-started"
+                            } else {
+                                "focus-updated"
+                            };
+                            let _ = app.emit(event, current);
                         }
                     }
                     Err(error) => eprintln!("focus clock failed: {error}"),
                 }
-                let now = chrono::Utc::now().timestamp_millis();
                 let mut schedule_events = match storage.take_schedule_notifications(now) {
                     Ok(events) => events,
                     Err(error) => {
@@ -313,6 +318,7 @@ fn enforce_foreground(
     }
     let mut notice = storage.restriction_for(&activity)?;
     let focus = storage.active_focus()?;
+    let session_id = focus.as_ref().map(|session| session.id);
     let preferences = storage.focus_preferences()?;
     let app_blocked = notice
         .as_ref()
@@ -368,8 +374,10 @@ fn enforce_foreground(
         if !focus_guard::still_foreground(&activity, window) {
             return Ok(wait);
         }
+        let focus_id =
+            session_id.filter(|_| notice.causes.iter().any(|cause| cause.kind == "focus"));
         let key = format!(
-            "{}:{}:{:?}:{guard_mode}",
+            "{}:{}:{:?}:{guard_mode}:{focus_id:?}",
             notice.subject_kind,
             notice.subject,
             notice

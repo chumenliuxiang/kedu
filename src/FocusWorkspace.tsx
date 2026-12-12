@@ -1,91 +1,41 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import * as api from "./api";
-import type { FocusAppearance, FocusState, FocusTask, FocusTaskInput, FocusWhitelistInput, FocusWorkspaceData, ScheduleImport, ScheduleImportItem, ScheduleItem, TargetCatalog, WebsiteWhitelistKind } from "./types";
+import type { FocusAppearance, FocusState, FocusTask, FocusWhitelistInput, FocusWorkspaceData, ScheduleImport, ScheduleImportItem, ScheduleItem, TargetCatalog, WebsiteWhitelistKind } from "./types";
 import { ApplicationIcon, useApplicationIcons } from "./components/ApplicationIcon";
 import { TargetPicker } from "./components/TargetPicker";
+import { useVisibleClock } from "./hooks/useVisibleClock";
 import { usePolledQuery } from "./hooks/usePolledQuery";
 import { FocusStatistics } from "./FocusStatistics";
+import { FocusTodos, FocusTodoEditor } from "./components/FocusTodos";
+import { FocusDial, ClockDigits } from "./components/FocusDial";
+import { FocusPreferencesSettings } from "./components/FocusPreferencesSettings";
+import { ThemeButton, WorkspaceHeader } from "./components/WorkspaceHeader";
+import { useTodoPreferences } from "./focusTodos";
+import { soundLabels, type AmbientControl } from "./hooks/useAmbience";
+import { queryFocusStatistics } from "./focusStatisticsApi";
+import { compactDuration } from "./format";
+import { focusDisplay, secondsText } from "./focusClock";
+import { scheduleDayMinute, scheduleEnd, scheduleMinute, scheduleStatus } from "./scheduleTime";
 import { createScheduleExample, ScheduleImportGuide } from "./ScheduleImportGuide";
+import { dateKey, shiftDate } from "./statisticsDates";
 import { Icon } from "./components/Icon";
-import { PageHeader } from "./components/ui";
+import { Segmented } from "./components/ui";
 import "./FocusWorkspace.css";
 
-const dateKey = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 export const emptyFocusWorkspace = (): FocusWorkspaceData => ({ tasks: [], session: null, whitelist: [], appearance: { style: "normal", size: "normal", autoImmerse: false }, preferences: { ...api.defaultFocusPreferences } });
-const secondsText = (milliseconds: number, remaining = true) => { const seconds = Math.max(0, remaining ? Math.ceil(milliseconds / 1000) : Math.floor(milliseconds / 1000)); const hours = Math.floor(seconds / 3600); return `${hours ? `${String(hours).padStart(2, "0")}:` : ""}${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`; };
-const statusText = (session: FocusState) => session.status === "away" ? "暂停中" : session.status === "resting" ? "休息中" : session.status === "completed" ? "已完成" : "进行中";
-const scheduleEnd = (item: ScheduleItem) => { const [hours, minutes] = item.start.split(":").map(Number); const total = hours * 60 + minutes + item.durationMinutes; return `${total >= 1440 ? "次日 " : ""}${String(Math.floor(total / 60) % 24).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`; };
 
-function Modal({ title, close, children, wide = false, closeBeforeRestore = false }: { title: string; close: () => void; children: React.ReactNode; wide?: boolean; closeBeforeRestore?: boolean }) {
+function Modal({ title, close, children, wide = false, closeBeforeRestore = false, busy = false }: { title: string; close: () => void; children: React.ReactNode; wide?: boolean; closeBeforeRestore?: boolean; busy?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { const before = document.activeElement; const dialog = ref.current; dialog?.showModal(); return () => { if (closeBeforeRestore && dialog?.open) dialog.close(); if (before instanceof HTMLElement && before.isConnected) before.focus(); }; }, []);
-  return <dialog ref={ref} className={`modal fw-modal ${wide ? "fw-modal-wide" : ""}`} onCancel={event => { event.preventDefault(); close(); }} aria-label={title}>
-    <header><h2>{title}</h2><button type="button" className="icon-button" aria-label="关闭" onClick={close}>×</button></header>{children}
+  return <dialog ref={ref} className={`modal fw-modal ${wide ? "fw-modal-wide" : ""}`} onCancel={event => { event.preventDefault(); if (!busy) close(); }} aria-label={title}>
+    <header><h2>{title}</h2><button type="button" className="icon-button" aria-label="关闭" disabled={busy} onClick={close}>×</button></header>{children}
   </dialog>;
 }
 
 function Tabs<T extends string>({ value, options, onChange, label }: { value: T; options: { value: T; label: string }[]; onChange: (value: T) => void; label: string }) {
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   return <div className="fw-tabs" role="tablist" aria-label={label}>{options.map((item, index) => <button ref={node => { refs.current[index] = node; }} key={item.value} type="button" role="tab" aria-selected={value === item.value} tabIndex={value === item.value ? 0 : -1} onClick={() => onChange(item.value)} onKeyDown={event => { if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return; event.preventDefault(); const next = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + options.length) % options.length; onChange(options[next].value); refs.current[next]?.focus(); }}>{item.label}</button>)}</div>;
-}
-
-/** Paints only the clock once per visible second. Backend snapshots own all phase transitions. */
-function useVisibleClock() {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => { let timer: number | undefined; const run = () => { clearInterval(timer); if (!document.hidden) { setNow(Date.now()); timer = window.setInterval(() => setNow(Date.now()), 1000); } }; run(); document.addEventListener("visibilitychange", run); return () => { clearInterval(timer); document.removeEventListener("visibilitychange", run); }; }, []);
-  return now;
-}
-
-export function focusDisplay(session: FocusState, now: number) {
-  const delta = Math.max(0, now - session.observedAt);
-  const learning = session.status === "focusing";
-  const remaining = session.remainingMilliseconds === null ? null : Math.max(0, session.remainingMilliseconds - (learning ? delta : 0));
-  const elapsed = session.elapsedMilliseconds + (learning ? Math.min(delta, session.remainingMilliseconds ?? delta) : 0);
-  const leave = Math.max(0, session.leaveRemainingMilliseconds - (session.status === "away" ? delta : 0));
-  // A phase snapshot can arrive before the visible clock's next tick. Never
-  // subtract that stale clock value and briefly add a second to a new break.
-  const observedNow = Math.max(now, session.observedAt);
-  const rest = Math.max(0, Math.min(session.restDurationSeconds * 1000, (session.breakEndsAt ?? observedNow) - observedNow));
-  return { remaining, elapsed, leave, rest };
-}
-
-function ClockDigits({ value, style }: { value: string; style: FocusAppearance["style"] }) {
-  const segments: Record<string, string> = { "0": "ab cdef".replace(" ", ""), "1": "bc", "2": "abged", "3": "abgcd", "4": "fgbc", "5": "afgcd", "6": "afgecd", "7": "abc", "8": "abcdefg", "9": "abfgcd" };
-  const paths: Record<string, string> = { a: "M4 1H16L18 3 16 5H4L2 3Z", b: "M17 5L19 3 21 5V16L19 18 17 16Z", c: "M17 20L19 18 21 20V31L19 33 17 31Z", d: "M4 31H16L18 33 16 35H4L2 33Z", e: "M0 20L2 18 4 20V31L2 33 0 31Z", f: "M0 5L2 3 4 5V16L2 18 0 16Z", g: "M4 16H16L18 18 16 20H4L2 18Z" };
-  return <div className={`fw-digits fw-digits-${style}`} role="img" aria-label={value}>{style === "flip" ? value.split(":").map((part, index) => <span className="fw-flip-part" aria-hidden="true" key={index}>{part}</span>) : style === "digital" ? value.split("").map((character, index) => character === ":" ? <svg className="fw-digit-colon" viewBox="0 0 8 36" aria-hidden="true" key={index}><circle cx="4" cy="11" r="1.6"/><circle cx="4" cy="25" r="1.6"/></svg> : <svg viewBox="0 0 22 36" aria-hidden="true" key={index}>{Object.entries(paths).map(([segment, d]) => <path key={segment} d={d} opacity={segments[character]?.includes(segment) ? 1 : .06}/>)}</svg>) : <span aria-hidden="true">{value}</span>}</div>;
-}
-
-function TimerFace({ session, appearance, onBoundary }: { session: FocusState; appearance: FocusAppearance; onBoundary: () => void }) {
-  const now = useVisibleClock();
-  const display = focusDisplay(session, now);
-  const boundary = session.status === "resting" ? display.rest === 0 : session.status === "away" ? display.leave === 0 : session.status === "focusing" && display.remaining === 0;
-  const requested = useRef("");
-  useEffect(() => { const key = `${session.id}-${session.status}-${session.observedAt}`; if (boundary && requested.current !== key) { requested.current = key; onBoundary(); } }, [boundary, session.id, session.status, session.observedAt, onBoundary]);
-  const milliseconds = session.status === "resting" ? display.rest : session.status === "away" ? display.leave : session.status === "completed" ? display.elapsed : display.remaining ?? display.elapsed;
-  const countingDown = session.status === "resting" || session.status === "away" || (session.status === "focusing" && display.remaining !== null);
-  const ratio = session.status === "resting" ? display.rest / Math.max(1, session.restDurationSeconds * 1000) : session.status === "away" ? display.leave / Math.max(1, session.leaveBudgetSeconds * 1000) : session.durationSeconds ? (display.remaining ?? 0) / (session.durationSeconds * 1000) : 1;
-  return <div className={`fw-timer-center fw-size-${appearance.size}`} data-testid="focus-clock">
-    <div className="fw-clock-ring"><svg viewBox="0 0 340 340" aria-hidden="true"><circle className="fw-ring-track" cx="170" cy="170" r="162"/><circle className="fw-ring-progress" cx="170" cy="170" r="162" pathLength="100" strokeDasharray="100" strokeDashoffset={100 - Math.max(0, Math.min(1, ratio)) * 100}/></svg>
-      <div className="fw-clock-face"><span className="fw-clock-label">{session.status === "away" ? "暂停剩余" : session.status === "resting" ? "休息" : session.status === "completed" ? "本次专注" : session.timerKind === "countup" ? "正向计时" : "专注剩余"}</span><ClockDigits value={secondsText(milliseconds, countingDown)} style={appearance.style}/>{session.status === "away" && <small>{display.remaining === null ? "已专注" : "学习剩余"} {secondsText(display.remaining ?? display.elapsed, display.remaining !== null)}</small>}</div>
-    </div>
-    <h1>{session.label}</h1><p role="status">{statusText(session)}{session.mode === "strict" && session.status !== "resting" && session.status !== "completed" ? " · 严格模式" : ""}</p>
-  </div>;
-}
-
-function TaskEditor({ task, pauseMinutes, close, save }: { task: FocusTask | null; pauseMinutes: number; close: () => void; save: (input: FocusTaskInput) => Promise<void> }) {
-  const [name, setName] = useState(task?.name ?? "");
-  const [timerKind, setKind] = useState<FocusTaskInput["timerKind"]>(task?.timerKind ?? "countdown");
-  const [duration, setDuration] = useState(task?.durationMinutes ?? 25);
-  const [mode, setMode] = useState<FocusTaskInput["mode"]>(task?.mode ?? "normal");
-  const [busy, setBusy] = useState(false); const [error, setError] = useState("");
-  return <Modal title={task ? "编辑任务" : "添加任务"} close={close}><form onSubmit={async event => { event.preventDefault(); if (busy) return; setBusy(true); try { await save({ id: task?.id, name: name.trim(), timerKind, durationMinutes: duration, mode }); close(); } catch (reason) { setError(String(reason)); } finally { setBusy(false); } }}>
-    <label>任务名称<input autoFocus aria-label="任务名称" value={name} maxLength={100} onChange={event => setName(event.target.value)} placeholder="例如：英语刷题" required/></label>
-    <fieldset><legend>计时方式</legend><div className="fw-choice-row">{(["countdown", "countup"] as const).map(kind => <button key={kind} type="button" aria-pressed={timerKind === kind} onClick={() => setKind(kind)}>{kind === "countdown" ? "倒计时" : "正向计时"}</button>)}</div></fieldset>
-    {timerKind === "countdown" && <><div className="fw-presets">{[25, 35].map(value => <button key={value} type="button" aria-pressed={duration === value} onClick={() => setDuration(value)}>{value} 分钟</button>)}</div><label>专注时长（分钟）<input aria-label="专注时长（分钟）" type="number" min="1" max="720" value={duration} onChange={event => setDuration(Number(event.target.value))} required/></label></>}
-    <label>专注模式<select value={mode} aria-label="专注模式" onChange={event => setMode(event.target.value as FocusTaskInput["mode"])}><option value="normal">普通模式</option><option value="strict">严格模式</option></select></label><p className="fw-field-note">{mode === "normal" ? pauseMinutes ? `每轮可累计暂停 ${pauseMinutes} 分钟` : "已在设置中关闭普通暂停" : "没有普通暂停，仍可提前完成"}</p>
-    {error && <p role="alert" className="fw-error">{error}</p>}<footer><button type="button" className="secondary" onClick={close}>取消</button><button className="primary" disabled={busy || !name.trim()}>保存任务</button></footer>
-  </form></Modal>;
 }
 
 const websiteScopes: { value: WebsiteWhitelistKind; label: string; placeholder: string; description: string }[] = [
@@ -153,8 +103,50 @@ function AppearanceEditor({ appearance, save, close }: { appearance: FocusAppear
 }
 
 function ScheduleEditor({ item, date, tasks, close, save }: { item: ScheduleItem | null; date: string; tasks: FocusTask[]; close: () => void; save: (date: string, item: ScheduleImportItem) => Promise<void> }) {
-  const [taskId, setTaskId] = useState(item?.taskId ?? 0); const [name, setName] = useState(item?.label ?? "学习"); const [minutes, setMinutes] = useState(item?.durationMinutes ?? 25); const [mode, setMode] = useState(item?.mode ?? "normal"); const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
-  return <Modal title={item ? "编辑专注时段" : "添加专注时段"} close={close}><form onSubmit={async event => { event.preventDefault(); const form = new FormData(event.currentTarget); setBusy(true); try { await save(String(form.get("date")), { label: name, taskId: taskId || null, start: String(form.get("start")), durationMinutes: minutes, mode }); close(); } catch (reason) { setError(String(reason)); } finally { setBusy(false); } }}><label>执行日期<input type="date" name="date" defaultValue={item?.date ?? date} required/></label><label>关联任务<select aria-label="关联任务" value={taskId} onChange={event => { const id = Number(event.target.value); setTaskId(id); const task = tasks.find(entry => entry.id === id); if (task) { setName(task.name); setMinutes(task.durationMinutes); setMode(task.mode); } }}><option value={0}>不关联任务</option>{tasks.map(task => <option key={task.id} value={task.id}>{task.name}</option>)}</select></label><label>时段名称<input value={name} onChange={event => setName(event.target.value)} required/></label><div className="field-row"><label>开始时间<input name="start" type="time" defaultValue={item?.start ?? "09:00"} required/></label><label>时长（分钟）<input type="number" min="1" max="720" value={minutes} onChange={event => setMinutes(Number(event.target.value))} required/></label></div><label>模式<select value={mode} onChange={event => setMode(event.target.value as "normal" | "strict")}><option value="normal">普通</option><option value="strict">严格</option></select></label>{error && <p role="alert" className="fw-error">{error}</p>}<footer><button className="secondary" type="button" onClick={close}>取消</button><button className="primary" disabled={busy}>保存时段</button></footer></form></Modal>;
+  const [taskId, setTaskId] = useState(item?.taskId ?? 0);
+  const [name, setName] = useState(item?.label ?? "学习");
+  const [minutes, setMinutes] = useState(item?.durationMinutes ?? 25);
+  const [mode, setMode] = useState(item?.mode ?? "normal");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const linkedTaskMissing = taskId !== 0 && !tasks.some(task => task.id === taskId);
+
+  return <Modal title={item ? "编辑专注时段" : "添加专注时段"} close={close} busy={busy}>
+    <form onSubmit={async event => {
+      event.preventDefault();
+      if (busy) return;
+      const form = new FormData(event.currentTarget);
+      setBusy(true);
+      setError("");
+      try {
+        await save(String(form.get("date")), { label: name.trim(), taskId: taskId || null, start: String(form.get("start")), durationMinutes: minutes, mode });
+        close();
+      } catch (reason) { setError(String(reason)); }
+      finally { setBusy(false); }
+    }}>
+      <fieldset className="fw-schedule-fields" disabled={busy}>
+        <label>执行日期<input type="date" name="date" defaultValue={item?.date ?? date} required/></label>
+        <label>关联任务<select aria-label="关联任务" value={taskId} onChange={event => {
+          const id = Number(event.target.value);
+          setTaskId(id);
+          const task = tasks.find(entry => entry.id === id);
+          if (task) { setName(task.name); setMinutes(task.durationMinutes); setMode(task.mode); }
+        }}>
+          <option value={0}>不关联任务</option>
+          {linkedTaskMissing && <option value={taskId} disabled>已删除任务，请重新选择</option>}
+          {tasks.map(task => <option key={task.id} value={task.id}>{task.name}</option>)}
+        </select></label>
+        <label>时段名称<input value={name} onChange={event => setName(event.target.value)} required/></label>
+        <div className="field-row">
+          <label>开始时间<input name="start" type="time" defaultValue={item?.start ?? "09:00"} required/></label>
+          <label>时长（分钟）<input type="number" min="1" max="720" value={minutes} onChange={event => setMinutes(Number(event.target.value))} required/></label>
+        </div>
+        <label>模式<select value={mode} onChange={event => setMode(event.target.value as ScheduleImportItem["mode"])}><option value="normal">普通</option><option value="strict">严格</option></select></label>
+      </fieldset>
+      {error && <p role="alert" className="fw-error">{error}</p>}
+      <footer><button className="secondary" type="button" disabled={busy} onClick={close}>取消</button><button className="primary" disabled={busy || linkedTaskMissing || !name.trim()}>保存时段</button></footer>
+    </form>
+  </Modal>;
 }
 
 function ImportTaskOptions({ tasks, link }: { tasks: FocusTask[]; link: string }) {
@@ -185,15 +177,13 @@ function ImportItemEditor({ item, link, tasks, close, save }: { item: ScheduleIm
   </form></Modal>;
 }
 
-function ScheduleImporter({ date, tasks, close, imported }: { date: string; tasks: FocusTask[]; close: () => void; imported: (date: string) => Promise<void> }) {
+function ScheduleImporter({ date, tasks, close, imported }: { date: string; tasks: FocusTask[]; close: () => void; imported: (date: string) => void }) {
   const [selectedDate, setDate] = useState(date);
   const [draft, setDraft] = useState(() => createScheduleExample(tasks));
   const [preview, setPreview] = useState<ScheduleImport | null>(null);
   const [links, setLinks] = useState<string[]>([]);
   const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
-  const [createdTasks, setCreatedTasks] = useState<FocusTask[]>([]);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
-  const availableTasks = [...tasks, ...createdTasks];
   const parse = () => {
     try {
       const value = JSON.parse(draft) as ScheduleImport;
@@ -206,100 +196,422 @@ function ScheduleImporter({ date, tasks, close, imported }: { date: string; task
   };
   const validate = () => {
     if (!preview) return "请先预览日程";
+    if (scheduleDayMinute(selectedDate) === null) return "请选择有效的执行日期";
     if (!preview.name.trim()) return "日程名称不能为空";
     if (!preview.items.length || preview.items.length > 48) return "日程需要 1 到 48 个时段";
     const ranges: { start: number; end: number }[] = [];
     for (const [index, item] of preview.items.entries()) {
       if (!item.label.trim()) return `第 ${index + 1} 个时段的名称不能为空`;
       if (links[index] === "new" && [...item.label.trim()].length > 100) return `第 ${index + 1} 个时段的任务名称不能超过 100 个字`;
-      const match = /^(\d{2}):(\d{2})$/.exec(item.start);
-      if (!match || Number(match[1]) > 23 || Number(match[2]) > 59) return `第 ${index + 1} 个时段的开始时间无效`;
+      const start = scheduleMinute(item.start);
+      if (start === null) return `第 ${index + 1} 个时段的开始时间无效`;
       if (!Number.isInteger(item.durationMinutes) || item.durationMinutes < 1 || item.durationMinutes > 720) return `第 ${index + 1} 个时段的时长须为 1 到 720 分钟`;
       if (!["normal", "strict"].includes(item.mode)) return `第 ${index + 1} 个时段的模式无效`;
-      if (!["none", "new"].includes(links[index]) && !availableTasks.some(task => String(task.id) === links[index])) return `第 ${index + 1} 个时段关联的任务不存在，请重新选择`;
-      const start = Number(match[1]) * 60 + Number(match[2]); ranges.push({ start, end: start + item.durationMinutes });
+      if (!["none", "new"].includes(links[index]) && !tasks.some(task => String(task.id) === links[index])) return `第 ${index + 1} 个时段关联的任务不存在，请重新选择`;
+      ranges.push({ start, end: start + item.durationMinutes });
     }
-    ranges.sort ( (a, b) => a.start - b.start );
+    ranges.sort((a, b) => a.start - b.start);
     if (ranges.some((range, index) => index > 0 && range.start < ranges[index - 1].end)) return "日程时段不能互相重叠";
     return "";
   };
-  return <><Modal title="导入日程" close={close} wide><form onSubmit={async event => {
+  return <><Modal title="导入日程" close={close} wide busy={busy}><form onSubmit={async event => {
     event.preventDefault(); if (!preview || busy) return;
     const validationError = validate(); if (validationError) { setError(validationError); return; }
     setBusy(true); setError("");
     try {
-      const items = []; const resolved = [...links];
-      for (const [index, item] of preview.items.entries()) {
-        let id = resolved[index];
-        if (id === "new") { const task = await api.saveFocusTask({ name: item.label.trim(), timerKind: "countdown", durationMinutes: item.durationMinutes, mode: item.mode }); id = String(task.id); resolved[index] = id; setCreatedTasks(current => [...current, task]); setLinks([...resolved]); }
-        items.push({ ...item, taskId: id === "none" ? null : Number(id) });
-      }
-      await api.importSchedule(selectedDate, { ...preview, items }); await imported(selectedDate); close();
+      const createTaskIndices = links.flatMap((link, index) => link === "new" ? [index] : []);
+      const items = preview.items.map((item, index) => ({ ...item, taskId: links[index] === "none" || links[index] === "new" ? null : Number(links[index]) }));
+      await api.importSchedule(selectedDate, { ...preview, items }, { createTaskIndices });
+      imported(selectedDate);
+      close();
     } catch (reason) { setError(String(reason)); } finally { setBusy(false); }
   }}>
-    <label>执行日期<input type="date" value={selectedDate} onChange={event => setDate(event.target.value)} required/></label>
-    <ScheduleImportGuide tasks={tasks} setDraft={value => { setDraft(value); setPreview(null); setError(""); }}/>
-    <label>日程 JSON<textarea aria-label="日程 JSON" spellCheck={false} value={draft} onChange={event => { setDraft(event.target.value); setPreview(null); }}/></label>
-    <p className="fw-field-note">请先点击“预览”，检查或编辑时段后再导入。修改 JSON 后需要重新预览。</p>
-    {error && <p role="alert" className="fw-error">{error}</p>}
-    {preview && <div className="fw-import-preview">
-      <label>日程名称<input value={preview.name} onChange={event => setPreview({ ...preview, name: event.target.value })}/></label>
-      {preview.items.map((item, index) => <div className="fw-import-row" key={index}>
-        <span><time>{item.start}</time><b>{item.label}</b><small>{item.durationMinutes} 分钟 · {item.mode === "strict" ? "严格" : "普通"} · {importTaskDescription(links[index], availableTasks)}</small></span>
-        <button type="button" className="secondary" aria-label={`编辑时段 ${item.label}`} onClick={() => setEditingIndex(index)}>编辑</button>
-        <button type="button" className="secondary" aria-label={`删除时段 ${item.label}`} onClick={() => { setPreview({ ...preview, items: preview.items.filter((_, i) => i !== index) }); setLinks(current => current.filter((_, i) => i !== index)); }}>删除</button>
-      </div>)}
-      {!preview.items.length && <p className="fw-field-note">没有可导入的时段，请重新预览 JSON。</p>}
-    </div>}
-    <p className="fw-field-note">将替换所选日期尚未开始的安排。</p><footer><button type="button" className="secondary" disabled={busy} onClick={parse}>预览</button><button className="primary" disabled={!preview?.items.length || busy}>导入</button></footer>
-  </form></Modal>{editingIndex !== null && preview && <ImportItemEditor item={preview.items[editingIndex]} link={links[editingIndex]} tasks={availableTasks} close={() => setEditingIndex(null)} save={(item, link) => { setPreview({ ...preview, items: preview.items.map((entry, i) => i === editingIndex ? item : entry) }); setLinks(current => current.map((entry, i) => i === editingIndex ? link : entry)); setError(""); }}/>}</>;
+    <fieldset className="fw-schedule-fields" disabled={busy}>
+      <label>执行日期<input type="date" value={selectedDate} onChange={event => { setDate(event.target.value); setError(""); }} required/></label>
+      <ScheduleImportGuide tasks={tasks} setDraft={value => { setDraft(value); setPreview(null); setError(""); }}/>
+      <label>日程 JSON<textarea aria-label="日程 JSON" spellCheck={false} value={draft} onChange={event => { setDraft(event.target.value); setPreview(null); setError(""); }}/></label>
+      <p className="fw-field-note">请先点击“预览”，检查或编辑时段后再导入。修改 JSON 后需要重新预览。</p>
+      {error && <p role="alert" className="fw-error">{error}</p>}
+      {preview && <div className="fw-import-preview">
+        <label>日程名称<input value={preview.name} onChange={event => setPreview({ ...preview, name: event.target.value })}/></label>
+        {preview.items.map((item, index) => <div className="fw-import-row" key={index}>
+          <span><time>{item.start}</time><b>{item.label}</b><small>{item.durationMinutes} 分钟 · {item.mode === "strict" ? "严格" : "普通"} · {importTaskDescription(links[index], tasks)}</small></span>
+          <button type="button" className="secondary" aria-label={`编辑时段 ${item.label}`} onClick={() => setEditingIndex(index)}>编辑</button>
+          <button type="button" className="secondary" aria-label={`删除时段 ${item.label}`} onClick={() => { setPreview({ ...preview, items: preview.items.filter((_, i) => i !== index) }); setLinks(current => current.filter((_, i) => i !== index)); }}>删除</button>
+        </div>)}
+        {!preview.items.length && <p className="fw-field-note">没有可导入的时段，请重新预览 JSON。</p>}
+      </div>}
+      <p className="fw-field-note">将替换所选日期尚未开始的安排。</p>
+    </fieldset>
+    <footer><button type="button" className="secondary" disabled={busy} onClick={parse}>预览</button><button className="primary" disabled={!preview?.items.length || busy}>导入</button></footer>
+  </form></Modal>{editingIndex !== null && preview && <ImportItemEditor item={preview.items[editingIndex]} link={links[editingIndex]} tasks={tasks} close={() => setEditingIndex(null)} save={(item, link) => { setPreview({ ...preview, items: preview.items.map((entry, i) => i === editingIndex ? item : entry) }); setLinks(current => current.map((entry, i) => i === editingIndex ? link : entry)); setError(""); }}/>}</>;
 }
 
-function ScheduleList({ tasks, changed }: { tasks: FocusTask[]; changed: () => Promise<void> }) {
-  const [date, setDate] = useState(dateKey); const [editor, setEditor] = useState<ScheduleItem | "new" | null>(null); const [importing, setImporting] = useState(false); const [error, setError] = useState("");
-  const query = useCallback(() => api.listSchedule(date), [date]); const { data: schedule, error: loadError, reload } = usePolledQuery(query, () => [] as ScheduleItem[], { intervalMs: 5000 });
-  const run = async (action: () => Promise<unknown>) => { try { await action(); reload(); await changed(); setError(""); } catch (reason) { setError(String(reason)); } };
-  const all = schedule.length > 0 && schedule.every(item => item.enabled || item.started);
-  return <section className="fw-schedules"><header><input type="date" aria-label="日程日期" value={date} onChange={event => setDate(event.target.value)}/><div><button className="secondary" disabled={!schedule.length} onClick={() => void run(() => api.setScheduleDayEnabled(date, !all))}>{all ? "全部关闭" : "全部开启"}</button><button className="secondary" onClick={() => setImporting(true)}>导入日程</button><button className="primary" onClick={() => setEditor("new")}>添加时段</button></div></header>{(error || loadError) && <p role="alert" className="fw-error">{error || loadError}</p>}
-    {schedule.length ? <ul>{schedule.map(item => <li key={item.id} className={item.enabled || item.started ? "" : "fw-schedule-off"}>
-      <div className="fw-schedule-time"><time>{item.start}</time><small>至 {scheduleEnd(item)}</small></div>
-      <div className="fw-schedule-copy"><h3>{item.label}</h3><p>{item.durationMinutes} 分钟 · {item.mode === "strict" ? "严格" : "普通"}{item.taskId ? ` · ${tasks.find(task => task.id === item.taskId)?.name ?? "已删除任务"}` : ""}</p></div>
-      <span className={`fw-schedule-status ${item.enabled && !item.started ? "is-enabled" : ""}`}>{item.started ? "已开始" : item.enabled ? "已开启" : "已关闭"}</span>
-      <div className="fw-row-actions"><button disabled={item.started} aria-label={`编辑时段 ${item.label}`} onClick={() => setEditor(item)}>编辑</button><button disabled={item.started} aria-label={`删除时段 ${item.label}`} onClick={() => { if (window.confirm("删除这个专注时段？")) void run(() => api.deleteScheduleItem(item.id)); }}>删除</button><label className="switch"><input type="checkbox" aria-label={`${item.label}启用`} disabled={item.started} checked={item.enabled} onChange={event => void run(() => api.setScheduleItemEnabled(item.id, event.target.checked))}/><i/></label></div>
-    </li>)}</ul> : <div className="fw-empty fw-empty-schedule"><p>这一天还没有安排</p><button className="secondary" onClick={() => setEditor("new")}>添加时段</button></div>}
-    {editor && <ScheduleEditor item={editor === "new" ? null : editor} date={date} tasks={tasks} close={() => setEditor(null)} save={async (selectedDate, input) => { await api.saveScheduleItem(editor === "new" ? null : editor.id, selectedDate, input); setDate(selectedDate); reload(); await changed(); }}/>}
-    {importing && <ScheduleImporter date={date} tasks={tasks} close={() => setImporting(false)} imported={async selectedDate => { setDate(selectedDate); reload(); await changed(); }}/>}
+function ScheduleList({ date, setDate, tasks, session, viewTimer, changed }: {
+  date: string;
+  setDate: (date: string) => void;
+  tasks: FocusTask[];
+  session: FocusState | null;
+  viewTimer: () => void;
+  changed: () => Promise<void>;
+}) {
+  const [editor, setEditor] = useState<ScheduleItem | "new" | null>(null);
+  const [importing, setImporting] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
+  const now = useVisibleClock();
+  const today = dateKey(new Date(now));
+  const validDate = scheduleDayMinute(date) !== null;
+  // The session identity refreshes the list as soon as a slot starts or ends.
+  const query = useCallback(async () => ({ date, revision, items: await api.listSchedule(date) }), [date, revision, session?.id, session?.status]);
+  const { data, state, error: loadError } = usePolledQuery<Awaited<ReturnType<typeof query>> | null>(query, () => null, { enabled: validDate, intervalMs: 5000 });
+  const current = data?.date === date ? data : null;
+  const schedule = current?.items ?? [];
+  const editable = schedule.filter(item => !item.started);
+  const all = editable.length > 0 && editable.every(item => item.enabled);
+  const busyRows = busy || state !== "ready" || current?.revision !== revision;
+
+  function selectDate(next: string) {
+    setError("");
+    setDate(next);
+  }
+
+  function refreshAfterWrite(next = date) {
+    selectDate(next);
+    setRevision(value => value + 1);
+    // A failed refresh must not make a successful import look as if it can be retried.
+    void changed().catch(reason => setError(`日程已更新，专注状态刷新失败：${String(reason)}`));
+  }
+
+  async function run(action: () => Promise<unknown>) {
+    if (busyRows) return;
+    setBusy(true);
+    setError("");
+    try { await action(); refreshAfterWrite(); }
+    catch (reason) { setError(String(reason)); setRevision(value => value + 1); }
+    finally { setBusy(false); }
+  }
+
+  return <section className="fw-schedules">
+    <header>
+      <div className="fw-schedule-date">
+        <button type="button" className="secondary" aria-label="前一天" title="前一天" disabled={!validDate || busy} onClick={() => selectDate(shiftDate(date, -1))}><Icon name="chevronLeft" size={14}/></button>
+        <input type="date" aria-label="日程日期" value={date} disabled={busy} onChange={event => selectDate(event.target.value)}/>
+        <button type="button" className="secondary" aria-label="后一天" title="后一天" disabled={!validDate || busy} onClick={() => selectDate(shiftDate(date, 1))}><Icon name="chevronRight" size={14}/></button>
+        <button type="button" className="secondary" disabled={date === today || busy} onClick={() => selectDate(today)}>今天</button>
+      </div>
+      <div className="fw-schedule-actions">
+        <button type="button" className="secondary" disabled={busyRows || !editable.length} onClick={() => void run(() => api.setScheduleDayEnabled(date, !all))}>{all ? "全部关闭" : "全部开启"}</button>
+        <button type="button" className="secondary" disabled={!validDate || busy} onClick={() => setImporting(true)}>导入日程</button>
+        <button type="button" className="primary" disabled={!validDate || busy} onClick={() => setEditor("new")}>添加时段</button>
+      </div>
+    </header>
+    {(error || (validDate && loadError)) && <p role="alert" className="fw-error">{error || loadError}</p>}
+    {!validDate ? <div className="fw-empty fw-empty-schedule"><p>请选择要查看的日期</p></div>
+      : state === "error" ? <div className="fw-empty fw-empty-schedule"><button type="button" className="secondary" onClick={() => setRevision(value => value + 1)}>重新读取</button></div>
+      : !current ? <div className="fw-empty fw-empty-schedule"><p role="status">正在读取安排…</p></div>
+      : schedule.length ? <ul aria-busy={busyRows}>{schedule.map(item => {
+        const status = scheduleStatus(item, session, now);
+        const active = status === "进行中" || status === "暂停中";
+        const waiting = status === "待开始" || status === "等待开始";
+        return <li key={item.id} className={status === "已关闭" || status === "已错过" ? "fw-schedule-off" : ""}>
+          <div className="fw-schedule-time"><time>{item.start}</time><small>至 {scheduleEnd(item)}</small></div>
+          <div className="fw-schedule-copy"><h3>{item.label}</h3><p>{item.durationMinutes} 分钟 · {item.mode === "strict" ? "严格" : "普通"}{item.taskId ? ` · ${tasks.find(task => task.id === item.taskId)?.name ?? "已删除任务"}` : ""}</p></div>
+          <span className={`fw-schedule-status ${active ? "is-active" : waiting ? "is-enabled" : ""}`}>{status}</span>
+          <div className="fw-row-actions">
+            {active ? <button type="button" onClick={viewTimer}>查看计时</button> : !item.started && <>
+              <button type="button" disabled={busyRows} aria-label={`编辑时段 ${item.label}`} onClick={() => setEditor(item)}>编辑</button>
+              <button type="button" disabled={busyRows} aria-label={`删除时段 ${item.label}`} onClick={() => { if (window.confirm("删除这个专注时段？")) void run(() => api.deleteScheduleItem(item.id)); }}>删除</button>
+              <label className="switch"><input type="checkbox" aria-label={`${item.label}启用`} disabled={busyRows} checked={item.enabled} onChange={event => void run(() => api.setScheduleItemEnabled(item.id, event.target.checked))}/><i/></label>
+            </>}
+          </div>
+        </li>;
+      })}</ul> : <div className="fw-empty fw-empty-schedule"><p>这一天还没有安排</p><button type="button" className="secondary" onClick={() => setEditor("new")}>添加时段</button></div>}
+    {editor && <ScheduleEditor item={editor === "new" ? null : editor} date={date} tasks={tasks} close={() => setEditor(null)} save={async (selectedDate, input) => {
+      await api.saveScheduleItem(editor === "new" ? null : editor.id, selectedDate, input);
+      refreshAfterWrite(selectedDate);
+    }}/>}
+    {importing && <ScheduleImporter date={date} tasks={tasks} close={() => setImporting(false)} imported={refreshAfterWrite}/>}
   </section>;
 }
 
-export function FocusWorkspace({ workspace, catalog, changed, timerRequest = 0, modalOpen = false }: { workspace: FocusWorkspaceData; catalog: TargetCatalog; changed: () => Promise<void>; timerRequest?: number; modalOpen?: boolean }) {
-  const [tab, setTab] = useState<"tasks" | "schedule" | "statistics">("tasks"); const [timer, setTimer] = useState(false); const [editing, setEditing] = useState<FocusTask | "new" | null>(null); const [whitelist, setWhitelist] = useState(false); const [appearance, setAppearance] = useState(false); const [error, setError] = useState(""); const [busy, setBusy] = useState(false); const [immersed, setImmersed] = useState(false); const [fullscreen, setFullscreen] = useState(false);
-  const [taskSearch, setTaskSearch] = useState("");
-  const host = useRef<HTMLDivElement>(null); const session = workspace.session;
-  useEffect(() => { if (timerRequest) setTimer(true); }, [timerRequest]);
-  const run = async (action: () => Promise<unknown>) => { if (busy) return; setBusy(true); setError(""); try { await action(); await changed(); } catch (reason) { setError(String(reason)); } finally { setBusy(false); } };
-  const leaveTimer = async () => { if (fullscreen) { try { if (api.isDesktop()) await getCurrentWindow().setFullscreen(false); else if (document.fullscreenElement) await document.exitFullscreen(); } catch (reason) { setError(String(reason)); } setFullscreen(false); } setTimer(false); setImmersed(false); };
-  const toggleFullscreen = async () => { try { if (api.isDesktop()) { const win = getCurrentWindow(); const next = !(await win.isFullscreen()); await win.setFullscreen(next); setFullscreen(next); } else if (document.fullscreenElement) { await document.exitFullscreen(); setFullscreen(false); } else { await host.current?.requestFullscreen(); setFullscreen(true); } } catch (reason) { setError(`无法全屏：${String(reason)}`); } };
-  useEffect(() => { if (!timer || !session || !workspace.appearance.autoImmerse || whitelist || appearance || modalOpen || session.status === "completed") { setImmersed(false); return; } let timeout: number | undefined; const wake = () => { clearTimeout(timeout); setImmersed(false); if (!document.hidden && document.hasFocus()) timeout = window.setTimeout(() => { if (!document.hidden && document.hasFocus()) setImmersed(true); }, 3000); }; const key = (event: KeyboardEvent) => { if (event.key === "Escape") setImmersed(false); wake(); }; wake(); window.addEventListener("pointermove", wake); window.addEventListener("pointerdown", wake); window.addEventListener("keydown", key); window.addEventListener("focus", wake); window.addEventListener("blur", wake); document.addEventListener("visibilitychange", wake); return () => { clearTimeout(timeout); window.removeEventListener("pointermove", wake); window.removeEventListener("pointerdown", wake); window.removeEventListener("keydown", key); window.removeEventListener("focus", wake); window.removeEventListener("blur", wake); document.removeEventListener("visibilitychange", wake); }; }, [timer, session?.id, session?.status, workspace.appearance.autoImmerse, whitelist, appearance, modalOpen]);
-  useEffect(() => { const onChange = () => { if (!api.isDesktop()) setFullscreen(Boolean(document.fullscreenElement)); }; document.addEventListener("fullscreenchange", onChange); return () => document.removeEventListener("fullscreenchange", onChange); }, []);
-  const active = session && session.status !== "completed" ? session : null;
-  const search = taskSearch.trim().toLocaleLowerCase();
-  const visibleTasks = search ? workspace.tasks.filter(task => task.name.toLocaleLowerCase().includes(search)) : workspace.tasks;
-  return <div className={`fw-workspace ${timer && session ? "fw-timer-workspace" : "kd-page"}`} ref={host} data-testid="focus-workspace">
-    {timer && session ? <section className={`fw-timer-scene ${session.status === "resting" ? "fw-rest" : ""} ${session.status === "away" ? "fw-away" : ""} ${immersed ? "fw-immersed" : ""}`} data-testid="focus-timer">
-      {!immersed && <header><button type="button" onClick={() => void leaveTimer()}><Icon name="chevronLeft" size={15}/>任务列表</button><button type="button" onClick={() => void toggleFullscreen()}>{fullscreen ? "退出全屏" : "全屏"}</button></header>}
-      <TimerFace session={session} appearance={immersed ? { ...workspace.appearance, style: "flip" } : workspace.appearance} onBoundary={changed}/>
-      {!immersed && <>{error && <p className="fw-error" role="alert">{error}</p>}<footer className="fw-timer-controls">
-        <div className="fw-timer-primary">{session.status === "focusing" && session.mode === "normal" && <button className="fw-main-control" disabled={busy || session.leaveRemainingMilliseconds <= 0} onClick={() => void run(() => api.pauseFocus(session.id))}>暂停</button>}{session.status === "away" && <button className="fw-main-control" disabled={busy} onClick={() => void run(() => api.resumeFocus(session.id))}>继续学习</button>}{["focusing", "away"].includes(session.status) && <button className={session.mode === "strict" ? "fw-main-control" : undefined} disabled={busy} onClick={() => void run(() => api.completeFocus(session.id))}>{session.timerKind === "countup" ? "完成专注" : "提前完成"}</button>}{session.status === "resting" && <button className="fw-main-control" disabled={busy} onClick={() => void run(() => api.skipFocusBreak(session.id))}>跳过休息</button>}{session.status === "completed" && <button className="fw-main-control" onClick={() => void leaveTimer()}>返回任务</button>}</div>
-        {session.mode === "normal" && session.status === "focusing" && <p className="fw-pause-available">暂停可用 {secondsText(session.leaveRemainingMilliseconds)}</p>}
-        <div className="fw-timer-tools"><button type="button" onClick={() => setWhitelist(true)}>白名单</button><button type="button" onClick={() => setAppearance(true)}>外观</button></div>
-      </footer></>}
-    </section> : <><PageHeader title="专注" subtitle="选择任务开始计时，按设置限制应用和网页。" actions={<><button className="secondary" onClick={() => setWhitelist(true)}><Icon name="shield" size={14}/>白名单</button>{tab === "tasks" && <button className="primary" onClick={() => setEditing("new")}><Icon name="plus" size={14}/>添加任务</button>}</>}/><header className="fw-workspace-header"><Tabs value={tab} onChange={setTab} label="专注页面" options={[{ value: "tasks", label: "任务" }, { value: "schedule", label: "日程" }, { value: "statistics", label: "统计" }]}/>
-      {tab === "tasks" && workspace.tasks.length > 0 && <label className="fw-task-search"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.5 12.5 4 4"/></svg><input type="search" aria-label="搜索任务" placeholder="搜索任务" value={taskSearch} onChange={event => setTaskSearch(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setTaskSearch(""); }}/></label>}</header>
-      {error && <p className="fw-error" role="alert">{error}</p>}{active && <button className="fw-resume-banner" onClick={() => setTimer(true)}><span className="fw-status-dot"/><span><b>{active.label}</b><small>{statusText(active)}</small></span><strong>返回计时<Icon name="chevronRight" size={14}/></strong></button>}
-      {tab === "tasks" ? workspace.tasks.length ? visibleTasks.length ? <ul className="fw-task-list">{visibleTasks.map(task => <li key={task.id}><article><header><h2>{task.name}</h2><div><button className="fw-edit-task" aria-label={`编辑 ${task.name}`} title="编辑" onClick={() => setEditing(task)}><Icon name="edit" size={14}/></button><button className="fw-delete-task" aria-label={`删除 ${task.name}`} title="删除" onClick={() => { if (window.confirm(`删除“${task.name}”？历史专注记录会保留。`)) void run(() => api.deleteFocusTask(task.id)); }}><Icon name="trash" size={14}/></button></div></header><p>{task.timerKind === "countup" ? <b className="fw-countup-label">正向计时</b> : <><b>{task.durationMinutes}</b> 分钟</>}{task.mode === "strict" && <span>严格</span>}</p><footer><small>{task.todayCompleted ? `今日已专注 ${task.todayCompleted} 次` : "今日尚未开始"}</small><button className="primary fw-start" disabled={busy || Boolean(active && active.status !== "resting")} onClick={() => void run(async () => { await api.startFocusTask(task.id); setTimer(true); })}><Icon name="play" size={12}/>开始</button></footer></article></li>)}</ul> : <div className="fw-empty fw-empty-search"><p role="status">没有找到匹配的任务</p><button className="secondary" onClick={() => setTaskSearch("")}>清除搜索</button></div> : <div className="fw-empty fw-empty-tasks"><span className="fw-empty-icon"><Icon name="focus" size={28} strokeWidth={1.5}/></span><h2>还没有任务</h2><p>为常做的事建一个任务，例如“英语精读 · 25 分钟”，之后一键开始。</p><button className="primary" onClick={() => setEditing("new")}><Icon name="plus" size={14}/>添加任务</button></div> : tab === "schedule" ? <ScheduleList tasks={workspace.tasks} changed={changed}/> : <FocusStatistics refreshKey={`${session?.id}-${session?.status}-${workspace.tasks.map(task => `${task.id}:${task.name}`).join("|")}`}/>}</>}
-    {editing && <TaskEditor task={editing === "new" ? null : editing} pauseMinutes={workspace.preferences.pauseMinutes} close={() => setEditing(null)} save={async input => { await api.saveFocusTask(input); await changed(); }}/>}
-    {whitelist && <Whitelist workspace={workspace} catalog={catalog} changed={changed} close={() => setWhitelist(false)}/>}
-    {appearance && <AppearanceEditor appearance={workspace.appearance} close={() => setAppearance(false)} save={async value => { await api.saveFocusAppearance(value); await changed(); }}/>}
+type FocusTab = "tasks" | "schedule" | "statistics";
+type Popover = "tasks" | "audio" | "prefs" | "appearance" | "whitelist" | "finish" | null;
+
+type FocusProps = {
+  workspace: FocusWorkspaceData;
+  catalog: TargetCatalog;
+  changed: () => Promise<void>;
+  timerRequest: number;
+  modalOpen: boolean;
+  onSuspend?: () => void;
+  selectedId: number | null;
+  onSelect: (id: number) => void;
+  tab: FocusTab;
+  onTab: (tab: FocusTab) => void;
+  audio: AmbientControl;
+  openTimer: () => void;
+  openFocus: () => void;
+  dayStartedAt: number;
+  home?: boolean;
+};
+
+function DaySummary({ start, session, open }: {
+  start: number; session: FocusState | null; open: () => void;
+}) {
+  const query = useCallback(async () => {
+    const end = new Date(start);
+    end.setDate(end.getDate() + 1);
+    return (await queryFocusStatistics({ start, end: end.getTime() })).range;
+  }, [start, session?.id, session?.status]);
+  const { data, error, reload } = usePolledQuery(query, () => null, { intervalMs: 30_000 });
+  if (error) return <button type="button" className="fc-link" title={error} onClick={reload}>统计读取失败，点击重试</button>;
+  return <button className="fc-total" type="button" onClick={open} title="查看专注统计">
+    <span>今日专注<b>{data ? compactDuration(data.milliseconds) : "—"}</b></span>
+    <span>完成轮数<b>{data ? data.completedCount + " 轮" : "—"}</b></span>
+    <Icon name="chevronRight" size={18}/>
+  </button>;
+}
+
+function SoundControl({ audio }: { audio: AmbientControl }) {
+  return <div className="fc-audio">
+    {(Object.keys(soundLabels) as Array<keyof typeof soundLabels>).map(id =>
+      <button type="button" key={id} className="fc-option" aria-pressed={id === audio.sound}
+        onClick={() => { audio.setError(""); audio.setSound(id); }}>
+        <Icon name="audio"/>{soundLabels[id]}{audio.sound === id && <Icon name="check" size={16}/>}
+      </button>
+    )}
+    <label>音量<input type="range" min={0} max={100} value={Math.round(audio.volume * 100)}
+      onChange={event => audio.setVolume(Number(event.target.value) / 100)}/>{Math.round(audio.volume * 100)}%</label>
+    <small>专注时播放，暂停和休息时静音。</small>
+    {audio.error && <p className="fw-error" role="alert">{audio.error}</p>}
+  </div>;
+}
+
+function useImmersion(enabled: boolean) {
+  const [hidden, setHidden] = useState(false);
+  useEffect(() => {
+    if (!enabled) { setHidden(false); return; }
+    let timeout: number | undefined;
+    const wake = () => {
+      window.clearTimeout(timeout);
+      setHidden(false);
+      if (!document.hidden && document.hasFocus()) timeout = window.setTimeout(() => setHidden(true), 3000);
+    };
+    const events = ["pointermove", "pointerdown", "keydown", "focus", "blur"];
+    wake();
+    events.forEach(name => window.addEventListener(name, wake));
+    document.addEventListener("visibilitychange", wake);
+    return () => {
+      window.clearTimeout(timeout);
+      events.forEach(name => window.removeEventListener(name, wake));
+      document.removeEventListener("visibilitychange", wake);
+    };
+  }, [enabled]);
+  return enabled && hidden;
+}
+
+export function FocusWorkspace({ workspace, catalog, changed, timerRequest, modalOpen, onSuspend,
+  selectedId, onSelect, tab, onTab, audio, home, openTimer, openFocus, dayStartedAt }: FocusProps) {
+  const [timer, setTimer] = useState(!home && timerRequest > 0);
+  const [preparing, setPreparing] = useState(false);
+  const [editing, setEditing] = useState<FocusTask | "new" | null>(null);
+  const [panel, setPanel] = useState<Popover>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [scheduleDate, setScheduleDate] = useState(() => dateKey(new Date()));
+  const host = useRef<HTMLDivElement>(null);
+  const { tasks, session, preferences, appearance } = workspace;
+  const prefs = useTodoPreferences();
+  const current = session?.status === "completed" && (!timer || preparing) ? null : session;
+  const scene = timer;
+  const selected = tasks.find(t => t.id === (current?.taskId ?? selectedId) && (current || !prefs.checked(t.id)))
+    ?? tasks.find(t => !prefs.checked(t.id)) ?? null;
+  const mode = current?.mode ?? selected?.mode ?? "normal";
+  const quiet = useImmersion(scene && !!current && current.status !== "completed" && appearance.autoImmerse && !modalOpen && !panel && !editing && !error);
+  const close = () => setPanel(null);
+  useEffect(() => {
+    if (session && session.status !== "completed") setPreparing(false);
+    if (session?.status !== "focusing" && session?.status !== "away") setPanel(value => value === "finish" ? null : value);
+  }, [session?.id, session?.status]);
+
+  useEffect(() => { if (!home && timerRequest) setTimer(true); }, [timerRequest, home]);
+  useEffect(() => {
+    const onChange = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+  useEffect(() => () => {
+    if (fullscreen && api.isDesktop()) void getCurrentWindow().setFullscreen(false).catch(() => {});
+  }, [fullscreen]);
+
+  const run = async (action: () => Promise<unknown>, after?: () => void) => {
+    if (busy) return;
+    setBusy(true); setError("");
+    try { await action(); await changed(); after?.(); }
+    catch (reason) { setError(String(reason)); }
+    finally { setBusy(false); }
+  };
+  const showTimer = () => { setPreparing(false); if (home) openTimer(); else setTimer(true); };
+  const expand = () => {
+    if (current) showTimer();
+    else if (home) openFocus();
+    else { setPreparing(true); setTimer(true); }
+  };
+  const launch = (task: FocusTask | null) => {
+    if (current && current.status !== "completed") { showTimer(); return; }
+    if (task) onSelect(task.id);
+    void run(() => task ? api.startFocusTask(task.id) : api.startFocus("快速专注", 25, "normal"), showTimer);
+  };
+  const edit = (task: FocusTask | null) => { close(); setEditing(task ?? "new"); };
+  const leaveTimer = async () => {
+    try {
+      if (fullscreen && api.isDesktop()) await getCurrentWindow().setFullscreen(false);
+      else if (document.fullscreenElement) await document.exitFullscreen();
+      setFullscreen(false); setTimer(false);
+    } catch (reason) { setError(String(reason)); }
+  };
+  const toggleFullscreen = async () => {
+    try {
+      if (api.isDesktop()) {
+        const win = getCurrentWindow();
+        const next = !(await win.isFullscreen());
+        await win.setFullscreen(next); setFullscreen(next);
+      } else if (document.fullscreenElement) await document.exitFullscreen();
+      else await host.current?.requestFullscreen();
+    } catch (reason) { setError(`无法全屏：${String(reason)}`); }
+  };
+  const phase = current?.status ?? "ready";
+  const active = current && (phase === "focusing" || phase === "away");
+  const paused = phase === "away";
+  const rest = phase === "resting";
+  const complete = phase === "completed";
+  const phaseTitle = paused ? "已暂停" : rest ? "休息中" : complete ? "专注完成" : "正在专注";
+  const canPause = current && (paused || (current.mode === "normal" && current.leaveRemainingMilliseconds > 0));
+  const soundButton = <button type="button" className="fc-link" onClick={() => setPanel("audio")}>
+    <Icon name="audio" size={17}/>{audio.sound === "off" ? "背景音" : soundLabels[audio.sound]}
+  </button>;
+  const dial = <FocusDial session={current} task={selected} appearance={appearance} immersive={scene} quiet={quiet}
+    onBoundary={() => void changed().catch(reason => setError(String(reason)))}
+    edit={() => edit(selected)} choose={() => setPanel("tasks")}/>;
+  const controls = <div className="fc-actions">
+    {!current && <button type="button" className="primary" disabled={busy} onClick={() => launch(selected)}>
+      <Icon name="play" size={16}/>开始专注</button>}
+    {active && canPause && <button type="button" className="primary" disabled={busy}
+      onClick={() => void run(() => paused ? api.resumeFocus(current.id) : api.pauseFocus(current.id))}>
+      <Icon name={paused ? "play" : "pause"} strokeWidth={2.6} size={16}/>{paused ? "继续" : "暂停"}</button>}
+    {active && <button type="button" className={canPause ? "fc-soft" : "primary"} disabled={busy}
+      onClick={() => setPanel("finish")}>{current.timerKind === "countup" ? "完成" : "提前完成"}</button>}
+    {rest && current && <button type="button" className="fc-soft" disabled={busy}
+      onClick={() => void run(() => api.skipFocusBreak(current.id), showTimer)}>跳过休息</button>}
+    {complete && current?.taskId && selected?.id === current.taskId &&
+      <button className="primary" type="button" disabled={busy} onClick={() => launch(selected)}><Icon name="repeat" size={16}/>再来一轮</button>}
+    {complete && <button className="fc-soft" type="button" onClick={() => void leaveTimer()}>返回{tab === "schedule" ? "日程" : "待办"}</button>}
+  </div>;
+
+  const waiting = current?.status === "focusing" && current.mode === "normal";
+  const settingsButton = <button type="button" className="fc-tool" aria-label="计时设置" title="计时设置" onClick={() => setPanel("prefs")}><Icon name="settings" size={17}/></button>;
+  const alert = (error || audio.error) && <button className="kd-toast" role="alert" onClick={() => { setError(""); audio.setError(""); }}>{error || audio.error}<Icon name="close"/></button>;
+  const card = <section data-phase={phase} className={`kd-card fc-panel ${home ? "fc-quick" : "fc-deck"}`}>
+    <header><h2><Icon name="focus" size={18}/>{current ? phaseTitle : home ? "快速专注" : "专注计时"}</h2>
+      {!home && settingsButton}
+      <button className="fc-tool" type="button" aria-label={home ? "打开专注页" : "展开计时"}
+        title={home ? "打开专注页" : "展开计时"} onClick={expand}>
+        <Icon name="expand" size={17}/>
+      </button>
+    </header>
+    {dial}
+    {!home && <div className="fc-mode">
+      {soundButton}
+      <button type="button" className="fc-link" onClick={() => current ? setPanel("prefs") : edit(selected)}>
+        <Icon name="shield" size={16}/>{mode === "strict" ? "严格模式" : "普通模式"}
+      </button>
+    </div>}
+    {controls}
+    {!home && <DaySummary start={dayStartedAt} session={session} open={() => onTab("statistics")}/>}
+    {alert}
+  </section>;
+
+  const dialogs = <>
+    {editing && <FocusTodoEditor task={editing === "new" ? null : editing} pauseMinutes={preferences.pauseMinutes}
+      close={() => setEditing(null)} changed={changed} onSelect={onSelect}/>}
+    {panel === "tasks" && <Modal title="选择待办" close={close}>
+      <div className="fc-options">
+        {tasks.filter(task => !prefs.checked(task.id)).map(task =>
+          <button type="button" className="fc-option" key={task.id} aria-pressed={task.id === selected?.id}
+            onClick={() => { onSelect(task.id); close(); }}>
+            <i style={{background: prefs.color(task.id)}}/><span>{task.name}</span>
+            <small>{task.timerKind === "countup" ? "正计时" : task.durationMinutes + " 分钟"}</small>
+          </button>)}
+        <button type="button" className="fc-option" onClick={() => edit(null)}><Icon name="plus" size={16}/>添加待办</button>
+      </div>
+    </Modal>}
+    {panel === "finish" && active && <Modal title="结束本轮专注？" close={close} busy={busy}>
+      <p className="fc-finish">{current.label} · 已专注 {secondsText(focusDisplay(current, Date.now()).elapsed, false)}。按实际专注时间记录，扣除暂停时间。</p>
+      {error && <p className="fw-error" role="alert">{error}</p>}
+      <footer><button className="secondary" onClick={close} disabled={busy}>取消</button>
+        <button className="primary" disabled={busy} onClick={() => void run(() => api.completeFocus(current.id), () => { close(); showTimer(); })}>结束并记录</button>
+      </footer>
+    </Modal>}
+    {panel === "audio" && <Modal title="背景音" close={close}><SoundControl audio={audio}/></Modal>}
+    {panel === "prefs" && <Modal title="计时设置" close={close} wide>
+      <div className="fc-settings">
+        <button type="button" className="secondary" onClick={() => setPanel("whitelist")}><Icon name="shield" size={16}/>白名单</button>
+        <button type="button" className="secondary" onClick={() => setPanel("appearance")}><Icon name="palette" size={16}/>计时器外观</button>
+      </div>
+      <FocusPreferencesSettings onSaved={changed}/>
+    </Modal>}
+    {panel === "whitelist" && <Whitelist workspace={workspace} catalog={catalog} changed={changed} close={close}/>}
+    {panel === "appearance" && <AppearanceEditor appearance={appearance} close={close}
+      save={async value => { await api.saveFocusAppearance(value); await changed(); }}/>}
+  </>;
+
+  if (home) return <>{card}{dialogs}</>;
+
+  return <div className={scene ? "fw-timer-workspace" : "fw-workspace"} ref={host} data-testid="focus-workspace">
+    {scene ? <section className="fc-scene" data-phase={phase} data-testid="focus-timer">
+      {quiet ? dial : <>
+        <header>
+          <button type="button" className="fc-link" onClick={() => void leaveTimer()}>
+            <Icon name="chevronLeft"/>返回{tab === "schedule" ? "日程" : "待办"}
+          </button>
+          {soundButton}{settingsButton}
+          {onSuspend && current && !complete && <button className="fc-tool" aria-label="悬浮计时" title="悬浮计时" onClick={onSuspend}><Icon name="pictureInPicture"/></button>}
+          <button type="button" className="fc-tool" aria-label={fullscreen ? "退出全屏" : "全屏"} title={fullscreen ? "退出全屏" : "全屏"} onClick={() => void toggleFullscreen()}><Icon name="expand"/></button>
+          <ThemeButton/>
+        </header>
+        <div className="fc-heading"><p>{current ? phaseTitle : "准备专注"}</p><h1>{current?.label ?? selected?.name ?? "快速专注"}</h1></div>
+        {dial}
+        <footer>
+          <p>{rest ? "下一轮由你手动开始" : complete ? "本轮已记入专注统计" : paused ? "暂停额度用完后自动继续" :
+            waiting ? "还可暂停 " + secondsText(current.leaveRemainingMilliseconds) : mode === "strict" ? "严格模式 · 本轮不能暂停" : "准备好后开始计时"}</p>
+          {controls}
+          {complete && current?.taskId && tasks.some(task => task.id === current.taskId) && !prefs.checked(current.taskId) &&
+            <button type="button" className="fc-link" onClick={() => { prefs.setChecked(current.taskId!, true); void leaveTimer(); }}><Icon name="check" size={16}/>同时标记待办完成</button>}
+        </footer>
+      </>}
+      {alert}
+    </section> : <>
+      <WorkspaceHeader title="专注">
+        <Segmented<FocusTab> value={tab} onChange={onTab} label="专注页面"
+          options={[{value: "tasks", label: "待办"}, {value: "schedule", label: "日程"}, {value: "statistics", label: "统计"}]}/>
+      </WorkspaceHeader>
+      {tab === "tasks" ? <div className="fc-workspace">
+        <FocusTodos tasks={tasks} session={session} selectedId={selected?.id ?? null} onSelect={onSelect}
+          onStart={launch} onEdit={edit} busy={busy} changed={changed} pauseMinutes={preferences.pauseMinutes}/>
+        {card}
+      </div> : <>
+        {current && <button type="button" className="fw-resume-banner" onClick={showTimer}>
+          <span className="fw-status-dot"/><span><b>{current.label}</b><small>{phaseTitle}</small></span>
+          <strong>返回计时<Icon name="chevronRight" size={14}/></strong>
+        </button>}
+        {tab === "schedule" ? <ScheduleList date={scheduleDate} setDate={setScheduleDate} tasks={tasks} session={session}
+          viewTimer={showTimer} changed={changed}/> :
+          <FocusStatistics refreshKey={`${session?.id}-${session?.status}-${tasks.map(task => task.id + task.name).join("|")}`}/>}
+      </>}
+    </>}
+    {dialogs}
   </div>;
 }

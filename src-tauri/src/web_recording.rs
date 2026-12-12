@@ -756,6 +756,63 @@ mod tests {
     }
 
     #[test]
+    fn excluded_domain_does_not_leak_through_native_samples_or_csv() {
+        let f = Fixture::new();
+        let mut settings = f.storage.settings().unwrap();
+        settings.title_exclusions = "bank.example".into();
+        f.storage.update_settings(settings).unwrap();
+        let start = Utc::now().timestamp_millis() - 1_000;
+        let title = "Synthetic private statement";
+        let native = edge_activity(title);
+        let mut page = observation(1, start, true, title, "bank.example/private");
+        page.domain = "bank.example".into();
+        let result = f
+            .storage
+            .observe_website_at(page, start, 7, Some(native.clone()))
+            .unwrap();
+        assert!(result.recording.page_confirmed);
+        f.storage.record_activity(&native).unwrap();
+        let end = Utc::now().timestamp_millis() + 1;
+        f.storage.tick_website_recording_at(end, 0, None).unwrap();
+
+        let db = f.storage.connection().unwrap();
+        for table in ["activity_segments", "web_activity_segments"] {
+            let (duration, titles): (i64, i64) = db
+                .query_row(
+                    &format!("SELECT SUM(ended_at-started_at), SUM(title!='') FROM {table}"),
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert!(duration > 0);
+            assert_eq!(titles, 0);
+        }
+
+        // Legacy raw rows must be redacted on export too. Allowed sites and
+        // ordinary applications still retain their titles.
+        db.execute_batch(
+            "INSERT INTO activity_segments(started_at,ended_at,app_name,process_path,title,idle)
+             VALUES(1,2,'Edge','msedge.exe','Legacy secret',0),
+                   (2,3,'Editor','editor.exe','Public note',0);
+             INSERT INTO web_activity_segments(started_at,ended_at,domain,title,idle)
+             VALUES(1,2,'bank.example','Legacy secret',0),
+                   (2,3,'docs.example','Public docs',0);",
+        )
+        .unwrap();
+        let output = f.path.with_extension("csv");
+        f.storage.export_csv(output.clone(), 0, end).unwrap();
+        let csv = fs::read_to_string(&output).unwrap();
+        fs::remove_file(output).unwrap();
+        assert!(!csv.contains(title));
+        assert!(!csv.contains("Legacy secret"));
+        assert!(csv.contains("Public note"));
+        assert!(csv.contains("Public docs"));
+        assert!(csv.contains("bank.example"));
+        assert!(!hide_native_title("editor.exe", "Edge", "msedge.exe"));
+        assert!(hide_native_title("bank.example", "Chrome", "chrome.exe"));
+    }
+
+    #[test]
     fn sub_poll_visit_survives_in_final_statistics_and_duplicate_delivery_is_idempotent() {
         let f = Fixture::new();
         f.observe(1, 100_000, true, "视频", "bilibili.com/video/BV123");

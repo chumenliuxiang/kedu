@@ -17,5 +17,5 @@
   root.dataset.colorMode = mode;
   root.dataset.accent = accent;
   root.style.colorScheme = mode;
-  root.style.backgroundColor = mode === 'dark' ? '#161618' : '#f5f5f7';
+  root.style.backgroundColor = mode === 'dark' ? '#111420' : '#f6f7fc';
 })();

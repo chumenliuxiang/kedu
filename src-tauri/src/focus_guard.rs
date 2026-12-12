@@ -111,30 +111,6 @@ fn subject(activity: &ActivityIdentity) -> String {
     crate::app_identity::canonical_executable(identity)
 }
 
-fn other_browser(identity: &str) -> bool {
-    matches!(
-        identity,
-        "chrome.exe"
-            | "firefox.exe"
-            | "quark.exe"
-            | "brave.exe"
-            | "opera.exe"
-            | "opera_gx.exe"
-            | "vivaldi.exe"
-            | "chromium.exe"
-            | "arc.exe"
-            | "browser.exe"
-            | "360chrome.exe"
-            | "360se.exe"
-            | "qqbrowser.exe"
-            | "sogouexplorer.exe"
-            | "iexplore.exe"
-            | "waterfox.exe"
-            | "librewolf.exe"
-            | "zen.exe"
-    )
-}
-
 fn page_identity(raw: &str, allow_pdf_viewer: bool) -> Page {
     let Ok(url) = Url::parse(raw) else {
         return Page::Unknown;
@@ -248,8 +224,6 @@ pub fn evaluate(
         .filter(|page| page_current(page, activity, window, now));
     let block = if app_blocked {
         Some(Block::Application)
-    } else if preferences.website_restriction && other_browser(&executable) {
-        Some(Block::UnsupportedBrowser)
     } else if preferences.website_restriction && executable == "msedge.exe" {
         match page.map(|page| &page.page) {
             Some(Page::AllowedSystem) => None,
@@ -262,6 +236,8 @@ pub fn evaluate(
             }
             Some(Page::Unknown) | None => Some(Block::BrowserUnconfirmed),
         }
+    } else if preferences.website_restriction && crate::app_identity::is_browser(&executable) {
+        Some(Block::UnsupportedBrowser)
     } else {
         None
     };

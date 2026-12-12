@@ -41,6 +41,8 @@ AGENTS.md
 /public/tauri.svg
 /tests/*
 !/tests/website_extension_unit.cjs
+!/tests/focus_clock.test.mjs
+/Kedu.zip
 *.sqlite*
 *.db
 .env

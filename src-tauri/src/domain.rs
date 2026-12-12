@@ -100,6 +100,23 @@ pub struct FocusState {
     pub completion_reason: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MiniStatus {
+    pub session: Option<FocusState>,
+    pub scheduled: bool,
+    pub upcoming: Option<UpcomingSchedule>,
+    pub theme: String,
+    pub accent: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpcomingSchedule {
+    pub label: String,
+    pub starts_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FocusTaskInput {
@@ -378,6 +395,7 @@ pub struct ScheduleItem {
     pub mode: String,
     pub enabled: bool,
     pub started: bool,
+    pub started_focus_id: Option<i64>,
     pub task_id: Option<i64>,
 }
 

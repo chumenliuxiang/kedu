@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 export type ColorMode = "light" | "dark";
 export type ThemePreference = ColorMode | "system";
 export const accents = [
-  { id: "blue", name: "蓝色", light: "#007aff", dark: "#0a84ff" },
+  { id: "blue", name: "蓝紫", light: "#595ee6", dark: "#777af7" },
   { id: "indigo", name: "靛蓝", light: "#5856d6", dark: "#6e6cf0" },
   { id: "purple", name: "紫色", light: "#a550d6", dark: "#bf5af2" },
   { id: "pink", name: "粉色", light: "#e8366a", dark: "#ff4f7b" },
@@ -19,7 +19,7 @@ export type AccentId = typeof accents[number]["id"];
 export const modes: { id: ThemePreference; name: string }[] = [
   { id: "light", name: "浅色" }, { id: "dark", name: "深色" }, { id: "system", name: "自动" },
 ];
-const background: Record<ColorMode, string> = { light: "#f5f5f7", dark: "#161618" };
+const background: Record<ColorMode, string> = { light: "#f6f7fc", dark: "#111420" };
 
 const desktop = () => "__TAURI_INTERNALS__" in window;
 const darkPalettes = new Set(["ink", "midnight", "plum", "dark"]);

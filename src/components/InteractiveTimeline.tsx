@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent } from "react";
+import type { KeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import type { TimelineItem } from "../types";
 import { chartColor, seriesPalette, useTheme } from "../theme";
 
@@ -60,7 +60,16 @@ const SegmentLayer = memo(function SegmentLayer({ segments }: { segments: Segmen
   </div>;
 });
 
-export const InteractiveTimeline = memo(function InteractiveTimeline({ items, start, end, compact = false, onSelect }: { items: TimelineItem[]; start: number; end: number; compact?: boolean; onSelect?: (item: TimelineItem) => void }) {
+type TimelineProps = {
+  items: TimelineItem[];
+  start: number;
+  end: number;
+  compact?: boolean;
+  onSelect?: (item: TimelineItem) => void;
+  renderTrack?: (viewStart: number, viewEnd: number) => ReactNode;
+};
+
+export const InteractiveTimeline = memo(function InteractiveTimeline({ items, start, end, compact = false, onSelect, renderTrack }: TimelineProps) {
   const { resolved } = useTheme();
   const [view, setViewState] = useState<View>(INITIAL_VIEW);
   const viewRef = useRef(view);
@@ -206,11 +215,13 @@ export const InteractiveTimeline = memo(function InteractiveTimeline({ items, st
   }, [viewStart, visibleRange]);
 
   return <section className={`kd-timeline ${compact ? "is-compact" : ""}`} data-testid="single-track-timeline" aria-label="应用时间轴">
-    <header><h2>时间轴</h2><div className="timeline-legend" aria-label="时间轴图例"><span><i className="is-active" aria-hidden="true"/>活动</span><span><i className="is-idle" aria-hidden="true"/>闲置</span></div>{zoom > 1 && <button className="kd-text-button" onClick={reset}>复位</button>}</header>
-    {items.length ? <>
+    <header><h2>{renderTrack ? "应用活动" : "时间轴"}</h2><div className="timeline-legend" aria-label="时间轴图例"><span><i className="is-active" aria-hidden="true"/>活动</span><span><i className="is-idle" aria-hidden="true"/>闲置</span></div>{zoom > 1 && <button className="kd-text-button" onClick={reset}>复位</button>}</header>
+    {items.length || renderTrack ? <>
       <div ref={viewport} className={`timeline-viewport ${dragging ? "dragging" : ""}`} tabIndex={0} role="region" aria-label={`活动时间轴，当前可见 ${segments.length} 段。加减键缩放，左右键移动，上下键选择活动，回车打开详情，Home 键复位。`} aria-describedby={hovered ? tipId : undefined} onDoubleClick={reset} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={stopDrag} onPointerCancel={stopDrag} onPointerLeave={() => { stopDrag(); updateHovered(null, true); }} onKeyDown={onKeyDown} onClick={event => { if (!moved.current) { const item = pressedItem.current ?? itemAtPointer(event); if (item) onSelect?.(item); } pressedItem.current = null; }}>
         <SegmentLayer segments={segments} />
+        {!items.length && <span className="timeline-empty">没有匹配记录</span>}
       </div>
+      {renderTrack?.(viewStart, viewStart + visibleRange)}
       <div className="timeline-labels">{ticks.map(tick => <span key={tick.time}>{tick.label}</span>)}</div>
     </> : <div className="timeline-empty">没有匹配记录</div>}
     {hovered && <div id={tipId} className="kd-timeline-tip" role="status"><strong>{hovered.appName}</strong><time>{dateFormatter.format(hovered.startedAt)} — {timeFormatter.format(hovered.endedAt)}</time><span>{hovered.title || "无窗口标题"}</span><b>{formatDuration(Math.round((hovered.milliseconds ?? hovered.seconds * 1000) / 1000))}</b></div>}

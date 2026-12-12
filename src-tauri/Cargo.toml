@@ -1,6 +1,6 @@
 [package]
 name = "kedu"
-version = "0.6.2"
+version = "0.6.3"
 description = "Local-first Windows activity tracker and focus guard"
 authors = ["Kedu contributors"]
 edition = "2021"

@@ -1,6 +1,6 @@
 //! UI appearance is stored independently from collector settings.
 use super::Storage;
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 
 const DEFAULT_THEME: &str = "light";
 const DEFAULT_ACCENT: &str = "blue";
@@ -21,20 +21,37 @@ fn is_valid_accent(accent: &str) -> bool {
     )
 }
 
+pub(super) fn read_theme(connection: &Connection) -> Result<String, String> {
+    let value: Option<String> = connection
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = 'ui_theme'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(value
+        .filter(|theme| is_valid_theme(theme))
+        .unwrap_or_else(|| DEFAULT_THEME.into()))
+}
+
+pub(super) fn read_accent(connection: &Connection) -> Result<String, String> {
+    let value: Option<String> = connection
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = 'ui_accent'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(value
+        .filter(|accent| is_valid_accent(accent))
+        .unwrap_or_else(|| DEFAULT_ACCENT.into()))
+}
+
 impl Storage {
     pub fn theme(&self) -> Result<String, String> {
-        let value: Option<String> = self
-            .connection()?
-            .query_row(
-                "SELECT value FROM app_settings WHERE key = 'ui_theme'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        Ok(value
-            .filter(|theme| is_valid_theme(theme))
-            .unwrap_or_else(|| DEFAULT_THEME.into()))
+        read_theme(&self.connection()?)
     }
 
     pub fn set_theme(&self, theme: &str) -> Result<String, String> {
@@ -52,18 +69,7 @@ impl Storage {
     }
 
     pub fn accent(&self) -> Result<String, String> {
-        let value: Option<String> = self
-            .connection()?
-            .query_row(
-                "SELECT value FROM app_settings WHERE key = 'ui_accent'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        Ok(value
-            .filter(|accent| is_valid_accent(accent))
-            .unwrap_or_else(|| DEFAULT_ACCENT.into()))
+        read_accent(&self.connection()?)
     }
 
     pub fn set_accent(&self, accent: &str) -> Result<String, String> {

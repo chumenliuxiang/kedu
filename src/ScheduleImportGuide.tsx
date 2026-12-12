@@ -8,7 +8,7 @@ export function createScheduleExample(tasks: FocusTask[], task?: FocusTask): str
     availableTasks: tasks.map(({ id, name }) => ({ id, name })),
     items: [
       { label: task?.name ?? "英语精读", start: "09:00", durationMinutes: task?.durationMinutes ?? 50, mode: task?.mode ?? "normal", taskId: task?.id ?? null },
-      { label: "复盘整理", start: "20:30", durationMinutes: 30, mode: "strict", taskId: null },
+      { label: "复盘整理", start: "21:00", durationMinutes: 30, mode: "strict", taskId: null },
     ],
   }, null, 2);
 }

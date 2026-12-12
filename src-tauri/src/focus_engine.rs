@@ -3,7 +3,8 @@
 use super::*;
 use crate::domain::{
     FocusAppearance, FocusNotification, FocusPreferences, FocusTask, FocusTaskInput,
-    FocusWhitelistEntry, FocusWhitelistInput, FocusWorkspace, ScheduleNotification,
+    FocusWhitelistEntry, FocusWhitelistInput, FocusWorkspace, MiniStatus, ScheduleNotification,
+    UpcomingSchedule,
 };
 use rusqlite::{Row, Transaction, TransactionBehavior};
 
@@ -801,6 +802,10 @@ mod tests {
             )
             .unwrap();
         let ongoing = storage.start_task_at(linked.id, start - 1000).unwrap();
+        let mini = storage.mini_status_at(start - 500).unwrap();
+        assert_eq!(mini.session.unwrap().id, ongoing.id);
+        assert!(!mini.scheduled);
+        assert!(mini.upcoming.is_none());
         storage
             .focus_action_at(ongoing.id, "pause", start)
             .unwrap_err();
@@ -824,6 +829,140 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(storage.list_schedule(date).unwrap()[0].started);
+
+        let paused_at = start + 45_000;
+        storage
+            .focus_action_at(scheduled.id, "pause", paused_at)
+            .unwrap();
+        let paused = storage.mini_status_at(paused_at + 500).unwrap();
+        assert!(paused.scheduled);
+        assert_eq!(paused.session.unwrap().status, "away");
+        storage
+            .focus_action_at(scheduled.id, "resume", paused_at + 2_000)
+            .unwrap();
+        let resumed = storage.mini_status_at(paused_at + 2_000).unwrap();
+        assert!(resumed.scheduled);
+        assert_eq!(resumed.session.unwrap().planned_end, start + 3_602_000);
+    }
+
+    #[test]
+    fn mini_status_finds_next_enabled_schedule_across_days() {
+        let storage = store("mini-next-schedule");
+        let today = Local::now().date_naive();
+        let start = scheduled_start(&today.to_string(), 9 * 60)
+            .unwrap()
+            .unwrap();
+        assert!(storage.mini_status_at(start).unwrap().upcoming.is_none());
+
+        for (date, label, enabled) in [
+            (today, "等待启动", true),
+            (today + chrono::Duration::days(1), "已关闭", false),
+            (today + chrono::Duration::days(3), "下次安排", true),
+        ] {
+            let item = storage
+                .save_schedule_item(
+                    None,
+                    date.to_string(),
+                    ScheduleImportItem {
+                        label: label.into(),
+                        start: "09:00".into(),
+                        duration_minutes: 30,
+                        mode: "normal".into(),
+                        task_id: None,
+                    },
+                )
+                .unwrap();
+            if !enabled {
+                storage.set_schedule_item_enabled(item.id, false).unwrap();
+            }
+        }
+
+        let pending = storage.mini_status_at(start + 1_000).unwrap();
+        assert!(pending.session.is_none());
+        let due = pending.upcoming.unwrap();
+        assert_eq!(due.label, "等待启动");
+        assert_eq!(due.starts_at, start);
+
+        let missed = start + 30 * 60_000;
+        let (session, started) = storage.tick_focus_schedule(missed).unwrap();
+        assert!(session.is_none());
+        assert!(!started);
+
+        let disabled = scheduled_start(&(today + chrono::Duration::days(1)).to_string(), 9 * 60)
+            .unwrap()
+            .unwrap()
+            + 1_000;
+        let (session, started) = storage.tick_focus_schedule(disabled).unwrap();
+        assert!(session.is_none());
+        assert!(!started);
+        storage.set_theme("dark").unwrap();
+        storage.set_accent("teal").unwrap();
+        let mini = storage.mini_status_at(disabled).unwrap();
+        assert!(mini.session.is_none());
+        assert!(!mini.scheduled);
+        assert_eq!(mini.theme, "dark");
+        assert_eq!(mini.accent, "teal");
+        let upcoming = mini.upcoming.unwrap();
+        assert_eq!(upcoming.label, "下次安排");
+        assert_eq!(
+            upcoming.starts_at,
+            scheduled_start(&(today + chrono::Duration::days(3)).to_string(), 9 * 60)
+                .unwrap()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn adjacent_schedule_replaces_rest_in_one_tick_across_midnight() {
+        let storage = store("schedule-midnight-handoff");
+        let today = NaiveDate::from_ymd_opt(2025, 1, 15).unwrap();
+        let tomorrow = today.succ_opt().unwrap();
+        let start = scheduled_start(&today.to_string(), 23 * 60 + 59)
+            .unwrap()
+            .unwrap();
+        let boundary = scheduled_start(&tomorrow.to_string(), 0).unwrap().unwrap();
+        for (date, time, label, duration) in [
+            (today, "23:59", "夜间安排", 1),
+            (tomorrow, "00:00", "次日安排", 25),
+        ] {
+            storage
+                .save_schedule_item(
+                    None,
+                    date.to_string(),
+                    ScheduleImportItem {
+                        label: label.into(),
+                        start: time.into(),
+                        duration_minutes: duration,
+                        mode: "normal".into(),
+                        task_id: None,
+                    },
+                )
+                .unwrap();
+        }
+
+        let (first, started) = storage.tick_focus_schedule(start).unwrap();
+        assert!(started);
+        let first = first.unwrap();
+        assert_eq!(first.label, "夜间安排");
+        assert_eq!(first.planned_end, boundary);
+
+        let (before, started) = storage.tick_focus_schedule(boundary - 1).unwrap();
+        assert!(!started);
+        assert_eq!(before.unwrap().id, first.id);
+
+        let (second, started) = storage.tick_focus_schedule(boundary).unwrap();
+        assert!(started);
+        let second = second.unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(second.label, "次日安排");
+        assert_eq!(second.status, "focusing");
+        assert_eq!(second.remaining_milliseconds, Some(25 * 60_000));
+        let mini = storage.mini_status_at(boundary).unwrap();
+        assert!(mini.scheduled);
+        assert_eq!(mini.session.unwrap().id, second.id);
+        let (repeated, started) = storage.tick_focus_schedule(boundary + 1_000).unwrap();
+        assert!(!started);
+        assert_eq!(repeated.unwrap().id, second.id);
     }
 
     #[test]
@@ -1512,6 +1651,99 @@ fn latest(tx: &Transaction<'_>, now: i64) -> Result<Option<Session>, String> {
     }
 }
 
+fn scheduled_start(date: &str, minute: i64) -> Result<Option<i64>, String> {
+    let naive = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .map_err(|error| error.to_string())?
+        .and_hms_opt((minute / 60) as u32, (minute % 60) as u32, 0)
+        .ok_or("日程时间无效")?;
+    Ok(Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|start| start.timestamp_millis()))
+}
+
+struct DueSchedule {
+    id: i64,
+    label: String,
+    starts_at: i64,
+    ends_at: i64,
+    mode: String,
+    task_id: Option<i64>,
+}
+
+fn due_schedule(connection: &Connection, now: i64) -> Result<Option<DueSchedule>, String> {
+    let today = Local
+        .timestamp_millis_opt(now)
+        .single()
+        .ok_or("无效时间")?
+        .date_naive();
+    let yesterday = today.pred_opt().ok_or("无效时间")?;
+    let mut statement = connection
+        .prepare(
+            "SELECT id,date,label,start_minute,duration_minutes,mode,task_id FROM scheduled_focus
+             WHERE date IN (?1,?2) AND enabled=1 AND started_focus_id IS NULL
+             ORDER BY date,start_minute,id",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(params![today.to_string(), yesterday.to_string()])
+        .map_err(|error| error.to_string())?;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let date: String = row.get(1).map_err(|error| error.to_string())?;
+        let minute = row.get(3).map_err(|error| error.to_string())?;
+        let duration: i64 = row.get(4).map_err(|error| error.to_string())?;
+        let Some(starts_at) = scheduled_start(&date, minute)? else {
+            continue;
+        };
+        let ends_at = starts_at + duration * 60_000;
+        if (starts_at..ends_at).contains(&now) {
+            return row
+                .get::<_, i64>(0)
+                .and_then(|id| {
+                    Ok(Some(DueSchedule {
+                        id,
+                        label: row.get(2)?,
+                        starts_at,
+                        ends_at,
+                        mode: row.get(5)?,
+                        task_id: row.get(6)?,
+                    }))
+                })
+                .map_err(|error| error.to_string());
+        }
+    }
+    Ok(None)
+}
+
+fn next_schedule(connection: &Connection, now: i64) -> Result<Option<UpcomingSchedule>, String> {
+    let local = Local.timestamp_millis_opt(now).single().ok_or("无效时间")?;
+    let mut statement = connection
+        .prepare(
+            "SELECT date, label, start_minute FROM scheduled_focus
+             WHERE enabled=1 AND started_focus_id IS NULL
+               AND (date > ?1 OR (date = ?1 AND start_minute >= ?2))
+             ORDER BY date, start_minute, id",
+        )
+        .map_err(|error| error.to_string())?;
+    let mut rows = statement
+        .query(params![
+            local.format("%Y-%m-%d").to_string(),
+            local.hour() * 60 + local.minute(),
+        ])
+        .map_err(|error| error.to_string())?;
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        let date: String = row.get(0).map_err(|error| error.to_string())?;
+        let minute = row.get(2).map_err(|error| error.to_string())?;
+        if let Some(starts_at) = scheduled_start(&date, minute)?.filter(|&start| start >= now) {
+            return Ok(Some(UpcomingSchedule {
+                label: row.get(1).map_err(|error| error.to_string())?,
+                starts_at,
+            }));
+        }
+    }
+    Ok(None)
+}
+
 fn validate_task(input: &FocusTaskInput) -> Result<(), String> {
     if input.name.trim().is_empty() || input.name.chars().count() > 100 {
         return Err("任务名称需要 1 到 100 个字".into());
@@ -1526,6 +1758,28 @@ fn validate_task(input: &FocusTaskInput) -> Result<(), String> {
         return Err("专注时长必须在 1 到 720 分钟之间".into());
     }
     Ok(())
+}
+
+pub(super) fn insert_focus_task(
+    connection: &Connection,
+    input: &FocusTaskInput,
+    now: i64,
+) -> Result<i64, String> {
+    validate_task(input)?;
+    connection
+        .execute(
+            "INSERT INTO focus_tasks(name,timer_kind,duration_minutes,mode,created_at,updated_at)
+             VALUES(?1,?2,?3,?4,?5,?5)",
+            params![
+                input.name.trim(),
+                input.timer_kind,
+                input.duration_minutes,
+                input.mode,
+                now
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(connection.last_insert_rowid())
 }
 
 fn validate_preferences(preferences: &FocusPreferences) -> Result<(), String> {
@@ -1663,6 +1917,45 @@ impl Storage {
         })
     }
 
+    pub(crate) fn mini_status_at(&self, now: i64) -> Result<MiniStatus, String> {
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let session = latest(&tx, now)?
+            .filter(|session| session.phase != "completed")
+            .map(|session| session.state(now));
+        let (scheduled, upcoming) = if let Some(session) = &session {
+            let scheduled = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM scheduled_focus WHERE started_focus_id = ?1)",
+                    [session.id],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            (scheduled, None)
+        } else if let Some(due) = due_schedule(&tx, now)? {
+            (
+                false,
+                Some(UpcomingSchedule {
+                    label: due.label,
+                    starts_at: due.starts_at,
+                }),
+            )
+        } else {
+            (false, next_schedule(&tx, now)?)
+        };
+        let status = MiniStatus {
+            session,
+            scheduled,
+            upcoming,
+            theme: super::theme::read_theme(&tx)?,
+            accent: super::theme::read_accent(&tx)?,
+        };
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(status)
+    }
+
     pub fn list_focus_tasks(&self) -> Result<Vec<FocusTask>, String> {
         let day = self.today_start_millis();
         let conn = self.connection()?;
@@ -1694,10 +1987,10 @@ impl Storage {
     }
 
     pub fn save_focus_task(&self, input: FocusTaskInput) -> Result<FocusTask, String> {
-        validate_task(&input)?;
         let conn = self.connection()?;
         let now = Utc::now().timestamp_millis();
         let id = if let Some(id) = input.id {
+            validate_task(&input)?;
             let count = conn
                 .execute(
                     "UPDATE focus_tasks SET name=?2,timer_kind=?3,duration_minutes=?4,
@@ -1717,10 +2010,7 @@ impl Storage {
             }
             id
         } else {
-            conn.execute("INSERT INTO focus_tasks(name,timer_kind,duration_minutes,mode,created_at,updated_at)
-                VALUES(?1,?2,?3,?4,?5,?5)",
-                params![input.name.trim(),input.timer_kind,input.duration_minutes,input.mode,now]).map_err(|e| e.to_string())?;
-            conn.last_insert_rowid()
+            insert_focus_task(&conn, &input, now)?
         };
         self.list_focus_tasks()?
             .into_iter()
@@ -1937,14 +2227,9 @@ impl Storage {
         };
         let mut events = Vec::new();
         for (id, date, label, minute, duration, session_id) in rows {
-            let naive = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-                .map_err(|e| e.to_string())?
-                .and_hms_opt((minute / 60) as u32, (minute % 60) as u32, 0)
-                .ok_or("日程时间无效")?;
-            let Some(start) = Local.from_local_datetime(&naive).earliest() else {
+            let Some(start) = scheduled_start(&date, minute)? else {
                 continue;
             };
-            let start = start.timestamp_millis();
             for (stage, occurred_at, notifications_enabled, sound_enabled) in [
                 (
                     "schedule_start",
@@ -2118,71 +2403,49 @@ impl Storage {
         }))
     }
 
-    pub(super) fn activate_due_schedule_at(&self, now: i64) -> Result<Option<FocusState>, String> {
+    /// Advance the current phase and hand off to a due slot in one transaction.
+    /// Observers see the resulting session rather than the rest it may replace.
+    pub(crate) fn tick_focus_schedule(
+        &self,
+        now: i64,
+    ) -> Result<(Option<FocusState>, bool), String> {
         let mut conn = self.connection()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
-        if latest(&tx, now)?.is_some_and(|s| matches!(s.phase.as_str(), "focusing" | "away")) {
-            tx.commit().map_err(|e| e.to_string())?;
-            return Ok(None);
-        }
-        let local = Utc
-            .timestamp_millis_opt(now)
-            .single()
-            .ok_or("无效时间")?
-            .with_timezone(&Local);
-        let date = local.date_naive();
-        let dates = [
-            date.format("%Y-%m-%d").to_string(),
-            (date - chrono::Duration::days(1))
-                .format("%Y-%m-%d")
-                .to_string(),
-        ];
-        let rows = {
-            let mut stmt=tx.prepare("SELECT id,date,label,start_minute,duration_minutes,mode,task_id FROM scheduled_focus
-                WHERE date IN (?1,?2) AND enabled=1 AND started_focus_id IS NULL ORDER BY date,start_minute,id").map_err(|e|e.to_string())?;
-            let values = stmt
-                .query_map(params![dates[0], dates[1]], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<i64>>(6)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?;
-            values
-        };
-        let mut result = None;
-        for (id, date, label, minute, duration, mode, task_id) in rows {
-            let naive = NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-                .map_err(|e| e.to_string())?
-                .and_hms_opt((minute / 60) as u32, (minute % 60) as u32, 0)
-                .ok_or("日程时间无效")?;
-            let Some(start) = Local.from_local_datetime(&naive).earliest() else {
-                continue;
-            };
-            let start = start.timestamp_millis();
-            let end = start + duration * 60_000;
-            if start <= now && now < end {
-                let session =
-                    insert_session(&tx, task_id, &label, "countdown", end - now, &mode, now)?;
+            .map_err(|error| error.to_string())?;
+        let current = latest(&tx, now)?;
+        let mut started_schedule = false;
+        let mut session = current.as_ref().map(|session| session.state(now));
+        if !current
+            .as_ref()
+            .is_some_and(|current| matches!(current.phase.as_str(), "focusing" | "away"))
+        {
+            if let Some(due) = due_schedule(&tx, now)? {
+                let started = insert_session(
+                    &tx,
+                    due.task_id,
+                    &due.label,
+                    "countdown",
+                    due.ends_at - now,
+                    &due.mode,
+                    now,
+                )?;
                 tx.execute(
                     "UPDATE scheduled_focus SET started_focus_id=?2 WHERE id=?1",
-                    params![id, session.id],
+                    params![due.id, started.id],
                 )
-                .map_err(|e| e.to_string())?;
-                result = Some(session.state(now));
-                break;
+                .map_err(|error| error.to_string())?;
+                session = Some(started.state(now));
+                started_schedule = true;
             }
         }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(result)
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok((session, started_schedule))
+    }
+
+    #[cfg(test)]
+    pub(super) fn activate_due_schedule_at(&self, now: i64) -> Result<Option<FocusState>, String> {
+        let (session, started) = self.tick_focus_schedule(now)?;
+        Ok(session.filter(|_| started))
     }
 }

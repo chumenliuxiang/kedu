@@ -136,10 +136,7 @@ fn backup_before_update(storage: &Storage) -> Result<PathBuf, String> {
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%9f");
     let destination = directory.join(format!("kedu-{timestamp}.sqlite"));
-    if let Err(error) = storage.backup_to(destination.clone()) {
-        let _ = fs::remove_file(&destination);
-        return Err(error);
-    }
+    storage.backup_to(destination.clone())?;
     Ok(destination)
 }
 

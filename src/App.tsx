@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import * as api from "./api";
 import type { ClassificationRule, Dashboard, FocusState, LimitRule, NewClassificationRule, NewLimitRule, RestrictionCause, RestrictionNotice, TargetCatalog } from "./types";
@@ -12,7 +13,13 @@ import { ReviewPage } from "./StatisticsPages";
 import { TodayPage } from "./pages/TodayPage";
 import { InsightsPage } from "./pages/InsightsPage";
 import { SettingsPage } from "./pages/SettingsPage";
-import { FocusWorkspace, emptyFocusWorkspace, focusDisplay } from "./FocusWorkspace";
+import { FocusWorkspace, emptyFocusWorkspace } from "./FocusWorkspace";
+import { focusDisplay, secondsText } from "./focusClock";
+import { useAmbience } from "./hooks/useAmbience";
+import { TodoDay } from "./focusTodos";
+import { dateKey } from "./statisticsDates";
+import { FloatingClock } from "./components/FloatingClock";
+import { useVisibleClock } from "./hooks/useVisibleClock";
 import { usePolledQuery } from "./hooks/usePolledQuery";
 import { useAppUpdate } from "./hooks/useAppUpdate";
 import { Icon } from "./components/Icon";
@@ -20,21 +27,17 @@ import { CommandPalette, type Command } from "./components/CommandPalette";
 import { pages, type Page } from "./shortcuts";
 import { toggleColorMode, useTheme, chooseTheme } from "./theme";
 import { compactDuration } from "./format";
+import "./styles/shell.css";
+import "./styles/dashboard.css";
+import "./styles/settings.css";
 
 const formatDuration = (seconds: number) => compactDuration(seconds * 1000);
-const clockText = (milliseconds: number) => { const seconds = Math.max(0, Math.ceil(milliseconds / 1000)); const hours = Math.floor(seconds / 3600); return `${hours ? `${hours}:` : ""}${String(Math.floor(seconds / 60) % 60).padStart(hours ? 2 : 1, "0")}:${String(seconds % 60).padStart(2, "0")}`; };
-
-function useTick(enabled: boolean) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => { if (!enabled) return; const timer = window.setInterval(() => { if (!document.hidden) setNow(Date.now()); }, 1000); return () => clearInterval(timer); }, [enabled]);
-  return now;
-}
 
 /** Sidebar footer: what is being recorded right now, or the running focus round. */
 function LiveStatus({ dashboard, session, onOpenFocus, onOpenToday }: { dashboard: Dashboard; session: FocusState | null; onOpenFocus: () => void; onOpenToday: () => void }) {
   const current = dashboard.currentActivity;
   const icons = useApplicationIcons(current && !session ? [current.processPath || current.appName] : []);
-  const now = useTick(Boolean(session));
+  const now = useVisibleClock(Boolean(session));
   if (session) {
     const display = focusDisplay(session, now);
     const value = session.status === "resting" ? display.rest : session.status === "away" ? display.leave : display.remaining ?? display.elapsed;
@@ -42,12 +45,14 @@ function LiveStatus({ dashboard, session, onOpenFocus, onOpenToday }: { dashboar
     return <button type="button" className={`sb-live is-focus is-${session.status}`} onClick={onOpenFocus} title="打开计时">
       <span className="sb-live-ring"><Icon name="focus" size={15} strokeWidth={2}/></span>
       <span className="sb-live-copy"><small>{label}</small><b>{session.label}</b></span>
-      <time className="kd-number">{clockText(value)}</time>
+      <time className="kd-number">{secondsText(value, session.status !== "focusing" || display.remaining !== null)}</time>
     </button>;
   }
   return <button type="button" className="sb-live" onClick={onOpenToday} title="查看今日">
-    {current && !current.idle ? <ApplicationIcon name={current.appName} target={current.processPath || current.appName} icons={icons} className="sb-live-icon"/> : <span className="sb-live-ring is-idle"><Icon name="idle" size={15}/></span>}
-    <span className="sb-live-copy"><small><i className={`kd-live-dot ${!current || current.idle ? "is-idle" : ""}`}/>{!current ? "等待记录" : current.idle ? "闲置中" : "正在记录"}</small><b>{current && !current.idle ? current.appName : `今日 ${formatDuration(dashboard.effectiveSeconds)}`}</b></span>
+    <small><i className={`kd-live-dot ${!current || current.idle ? "is-idle" : ""}`}/>{!current ? "等待记录" : current.idle ? "闲置中" : "正在记录"}</small>
+    <b>{current && !current.idle && <ApplicationIcon name={current.appName} target={current.processPath || current.appName} icons={icons} className="sb-live-icon"/>}
+      <span>{current && !current.idle ? current.appName : `今日 ${formatDuration(dashboard.effectiveSeconds)}`}</span>
+    </b>
   </button>;
 }
 
@@ -59,8 +64,14 @@ function App() {
   const [categoryRulesOpen, setCategoryRulesOpen] = useState(false);
   const [exchange, setExchange] = useState<ExchangeRequest | null>(null);
   const [error, setError] = useState("");
+  const suspend = api.isDesktop() ? () => {
+    void invoke("open_mini_window").catch(reason => setError(`无法挂起：${String(reason)}`));
+  } : undefined;
   const [restriction, setRestriction] = useState<RestrictionNotice | null>(null);
   const [timerRequest, setTimerRequest] = useState(0);
+  const [floating, setFloating] = useState(false);
+  const [focusTab, setFocusTab] = useState<"tasks" | "schedule" | "statistics">("tasks");
+  const [selectedId, setSelectedId] = useState<number | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<LimitRule | null>(null);
   const [editingClassification, setEditingClassification] = useState<ClassificationRule | null>(null);
@@ -105,8 +116,13 @@ function App() {
       void refreshCatalog().then(success => { if (!success) window.setTimeout(() => batch.forEach(value => catalogRequests.current.delete(value)), 60_000); });
     }, 750);
   }, [catalogReady, targetCatalog, refreshCatalog]);
-  const navigate = useCallback((next: Page) => { setPage(next); if (next !== "classification") setCategoryRulesOpen(false); content.current?.scrollTo({ top: 0 }); }, []);
-  const openTimer = useCallback(() => { navigate("focus"); setTimerRequest(value => value + 1); }, [navigate]);
+  const navigate = useCallback((next: Page) => {
+    setPage(next);
+    if (next !== "focus") { setTimerRequest(0); setFocusTab("tasks"); }
+    if (next !== "classification") setCategoryRulesOpen(false);
+    content.current?.scrollTo({ top: 0 });
+  }, []);
+  const openTimer = useCallback(() => { setFloating(false); navigate("focus"); setTimerRequest(value => value + 1); }, [navigate]);
   useEffect(() => {
     if (!api.isDesktop()) {
       if (new URLSearchParams(location.search).has("restriction")) setRestriction({ appName: "微信", title: "微信", subjectKind: "application", subject: "WeChat.exe", causes: [{ ruleId: 0, ruleName: "学习", kind: "focus", usedSeconds: 0, limitSeconds: 0 }] });
@@ -114,11 +130,19 @@ function App() {
     }
     let stopped = false;
     const receive = async () => { try { const notice = await api.takeRestrictionNotice(); if (!stopped && notice) { setRestriction(notice); reloadFocus(); } } catch (reason) { if (!stopped) setError(String(reason)); } };
-    const subscriptions = [listen("restriction-triggered", () => void receive()), listen("focus-updated", () => { reloadFocus(); refresh(); }), listen("focus-started", () => { reloadFocus(); refresh(); })];
+    // Hidden windows stop polling. Keep the audio in sync with native transitions
+    // (including a pause in the mini window) without waking the dashboard.
+    const phaseChanged = () => {
+      if (stopped) return;
+      if (document.hidden) {
+        void focusQuery().catch(reason => setError(String(reason)));
+      } else { reloadFocus(); refresh(); }
+    };
+    const subscriptions = [listen("restriction-triggered", () => void receive()), listen("focus-updated", phaseChanged), listen("focus-started", phaseChanged)];
     // Subscribe before consuming a notice saved while this WebView was being created.
     void Promise.all(subscriptions).then(() => { if (!stopped) void receive(); });
     return () => { stopped = true; for (const pending of subscriptions) void pending.then(unlisten => unlisten()); };
-  }, [reloadFocus, refresh]);
+  }, [reloadFocus, refresh, focusQuery]);
 
   // Desktop keyboard habits: Ctrl+number pages, Ctrl+K palette, Ctrl+, settings.
   useEffect(() => {
@@ -142,9 +166,14 @@ function App() {
   const session = workspace.session;
   const focus = session && ["focusing", "away"].includes(session.status) ? session : null;
   const liveSession = session && session.status !== "completed" ? session : null;
-  const focusAction = async (action: "leave" | "return" | "end" | "cancelEnd") => {
-    if (!focus) return;
-    try { if (action === "leave") await api.pauseFocus(focus.id); if (action === "return") await api.resumeFocus(focus.id); if (action === "end") { await api.completeFocus(focus.id); openTimer(); } await changed(); } catch (reason) { setError(String(reason)); }
+  useEffect(() => { if (!liveSession) setFloating(false); }, [liveSession?.id]);
+  const floatTimer = suspend ?? (liveSession ? () => { navigate("today"); setFloating(true); } : undefined);
+  const audio = useAmbience(session?.status === "focusing", session?.id);
+  const focusProps = {
+    workspace, catalog: targetCatalog, changed, timerRequest, onSuspend: floatTimer,
+    selectedId, onSelect: setSelectedId, tab: focusTab, onTab: setFocusTab, audio,
+    modalOpen: Boolean(restriction || paletteOpen), dayStartedAt: dashboard?.dayStartedAt ?? 0,
+    openTimer, openFocus: () => navigate("focus"),
   };
   const submitRule = async (rule: NewLimitRule, reminders: number[]) => { await api.saveRuleWithReminders(editingRule?.id ?? null, rule, reminders); ruleDialog.current?.close(); setEditingRule(null); refresh(); await refreshCatalog(); };
   const submitClassification = async (rule: NewClassificationRule) => {
@@ -170,48 +199,58 @@ function App() {
   const commands = useMemo<Command[]>(() => [
     ...pages.map(item => ({ id: `page-${item.id}`, title: item.label, subtitle: "前往页面", icon: item.icon, group: "页面", shortcut: item.shortcut, keywords: item.id, run: () => navigate(item.id) })),
     ...(liveSession ? [{ id: "timer", title: "返回计时", subtitle: liveSession.label, icon: "focus", group: "专注", run: openTimer }] : []),
-    ...workspace.tasks.map(task => ({ id: `task-${task.id}`, title: `开始专注：${task.name}`, subtitle: task.timerKind === "countup" ? "正向计时" : `${task.durationMinutes} 分钟${task.mode === "strict" ? " · 严格" : ""}`, icon: "play", group: "专注", keywords: "focus start 开始", run: () => { if (focus) { openTimer(); return; } void api.startFocusTask(task.id).then(async () => { await changed(); openTimer(); }).catch(reason => setError(String(reason))); } })),
+    ...workspace.tasks.map(task => ({ id: `task-${task.id}`, title: `开始专注：${task.name}`, subtitle: task.timerKind === "countup" ? "正向计时" : `${task.durationMinutes} 分钟${task.mode === "strict" ? " · 严格" : ""}`, icon: "play", group: "专注", keywords: "focus start 开始", run: () => { if (liveSession) { openTimer(); return; } setSelectedId(task.id); void api.startFocusTask(task.id).then(async () => { await changed(); openTimer(); }).catch(reason => setError(String(reason))); } })),
     { id: "new-limit", title: "新增每日限制", icon: "limits", group: "操作", keywords: "limit rule 额度", run: () => { navigate("rules"); requestAnimationFrame(() => openRule(null)); } },
     { id: "theme-toggle", title: resolved === "dark" ? "切换到浅色外观" : "切换到深色外观", icon: resolved === "dark" ? "sun" : "moon", group: "外观", shortcut: "Ctrl Shift L", keywords: "theme dark light 主题", run: toggleColorMode },
     { id: "theme-system", title: "外观跟随系统", icon: "palette", group: "外观", keywords: "theme system 主题 自动", run: () => chooseTheme("system") },
     { id: "export-backup", title: "导出完整备份", icon: "download", group: "数据", keywords: "backup 备份", run: () => { void api.exportBackup().then(result => { if (result) setError(`备份已保存：${result}`); }).catch(reason => setError(String(reason))); } },
     { id: "export-csv", title: "导出 CSV 明细", icon: "list", group: "数据", keywords: "csv export 导出", run: () => { void api.exportActivityCsv().then(result => { if (result) setError(`明细已导出：${result}`); }).catch(reason => setError(String(reason))); } },
-  ], [navigate, liveSession, workspace.tasks, focus, openTimer, changed, resolved, openRule]);
+  ], [navigate, liveSession, workspace.tasks, openTimer, changed, resolved, openRule]);
 
   if (!dashboard) return <div className="kd-loading"><span className="brand-glyph large">刻</span>{refreshError ? <><p role="alert">{refreshError}</p><button onClick={refresh}>重试</button></> : <p>正在读取本地记录…</p>}</div>;
   const toast = error || refreshError || focusError;
   let lastGroup: string | null = null;
   return <div className="app-shell">
     <aside className="sidebar">
-      <div className="sb-brand"><span className="brand-glyph" aria-hidden="true">刻</span><strong>刻度</strong></div>
+      <div className="sb-brand">
+        <img src="/kedu.svg" width="35" height="35" alt=""/>
+        <strong>刻度</strong><small>Kedu</small>
+      </div>
       <button type="button" className="sb-search" onClick={() => setPaletteOpen(true)}><Icon name="search" size={14}/><span>搜索</span><kbd>Ctrl K</kbd></button>
       <nav aria-label="主要导航">{pages.filter(item => item.id !== "settings").map(item => {
         const header = item.group !== lastGroup ? item.group : null; lastGroup = item.group;
         return <div key={item.id} className="sb-item-wrap">{header && <small className="sb-group">{header}</small>}
           <button type="button" aria-label={item.label} aria-current={page === item.id ? "page" : undefined} className={page === item.id ? "active" : ""} onClick={() => navigate(item.id)}>
-            <Icon name={item.icon} size={17}/><span>{item.label}</span>{item.id === "focus" && liveSession && <i className="sb-badge" aria-label="专注进行中"/>}
+            <Icon name={item.id === "today" ? "apps" : item.icon} size={19}/><span>{item.label}</span>{item.id === "focus" && liveSession && <i className="sb-badge" aria-label="专注进行中"/>}
           </button></div>;
       })}</nav>
       <div className="sb-footer">
         <LiveStatus dashboard={dashboard} session={liveSession} onOpenFocus={openTimer} onOpenToday={() => navigate("today")}/>
-        <button type="button" aria-label="设置" aria-describedby={updateAvailable ? "sb-update" : undefined} aria-current={page === "settings" ? "page" : undefined} className={`sb-settings ${page === "settings" ? "active" : ""}`} onClick={() => navigate("settings")}><Icon name="settings" size={17}/><span>设置</span>{updateAvailable && <small className="sb-update" id="sb-update">有更新</small>}</button>
+        {floatTimer && <button type="button" className="sb-footer-button" onClick={floatTimer}><Icon name="pictureInPicture" size={17}/><span>挂起</span></button>}
+        <button type="button" aria-label="设置" aria-describedby={updateAvailable ? "sb-update" : undefined} aria-current={page === "settings" ? "page" : undefined} className={`sb-footer-button ${page === "settings" ? "active" : ""}`} onClick={() => navigate("settings")}><Icon name="settings" size={17}/><span>设置</span>{updateAvailable && <small className="sb-update" id="sb-update">有更新</small>}</button>
       </div>
     </aside>
     <main className="content" ref={content}>
       {toast && <div className="kd-toast" role="alert"><span>{toast}</span><button aria-label="关闭提示" onClick={() => { setError(""); refresh(); reloadFocus(); }}><Icon name="close" size={14}/></button></div>}
-      <div className="content-inner" key={page}>
-        {page === "today" && <TodayPage dashboard={dashboard} catalog={targetCatalog} discoverApplications={discoverApplications} rules={rules} focus={focus} openFocus={() => { setTimerRequest(liveSession ? timerRequest + 1 : 0); navigate("focus"); }} openRules={() => navigate("rules")} focusAction={focusAction}/>}
+      <TodoDay.Provider value={dateKey(new Date(dashboard.dayStartedAt))}>
+      <div className={page === "today" || page === "focus" ? "content-inner is-workspace" : "content-inner"} key={page}>
+        {page === "today" && <TodayPage dashboard={dashboard} catalog={targetCatalog} discoverApplications={discoverApplications}
+          rules={rules} workspace={workspace} openRules={() => navigate("rules")}
+          openSchedule={() => { setFocusTab("schedule"); navigate("focus"); }}
+          quickFocus={<FocusWorkspace {...focusProps} home/>}/>}
         {page === "review" && <ReviewPage catalog={targetCatalog} discoverApplications={discoverApplications}/>}
         {page === "insights" && <InsightsPage/>}
-        {page === "focus" && <FocusWorkspace workspace={workspace} catalog={targetCatalog} changed={changed} timerRequest={timerRequest} modalOpen={Boolean(restriction)}/>}
+        {page === "focus" && <FocusWorkspace {...focusProps}/>}
         {page === "rules" && <LimitsWorkspace mode="limits" rules={rules} catalog={targetCatalog} classifications={classifications} openRule={openRule} openClassification={rule => { setEditingClassification(rule); classificationDialog.current?.showModal(); }} toggleRule={toggleRule} deleteRule={deleteRule} toggleClassification={toggleClassification} deleteClassification={deleteClassification}/>}
         {page === "classification" && <><div hidden={categoryRulesOpen}><ClassificationWorkspace revision={categoryRevision} onChanged={() => { setCategoryRevision(value => value + 1); refresh(); }} onRules={() => setCategoryRulesOpen(true)} onExchange={(mode, keys, query) => setExchange({ mode, keys, query })}/></div>{categoryRulesOpen && <><button className="kd-back kd-back-floating" onClick={() => { setCategoryRulesOpen(false); setCategoryRevision(value => value + 1); }}><Icon name="chevronLeft" size={16}/>返回分类</button><LimitsWorkspace mode="categories" rules={rules} catalog={targetCatalog} classifications={classifications} openRule={() => {}} openClassification={rule => { setEditingClassification(rule); classificationDialog.current?.showModal(); }} toggleRule={toggleRule} deleteRule={deleteRule} toggleClassification={toggleClassification} deleteClassification={deleteClassification}/></>}</>}
         {page === "settings" && <SettingsPage onFocusSettingsSaved={changed} updater={updater}/>}
       </div>
+      </TodoDay.Provider>
     </main>
     <RuleDialog dialogRef={ruleDialog} editing={editingRule} catalog={targetCatalog} onSave={submitRule}/><ClassificationDialog dialogRef={classificationDialog} editing={editingClassification} catalog={targetCatalog} onSave={submitClassification}/>
     {exchange && <ClassificationExchange request={exchange} onClose={() => setExchange(null)} onChanged={() => { setCategoryRevision(value => value + 1); refresh(); }}/>}
     {restriction && <RestrictionScreen notice={restriction} focus={focus} grant={grantEmergency} pause={useWrapUp} close={() => setRestriction(null)} returnToTimer={() => { setRestriction(null); openTimer(); }}/>}
+    {floating && liveSession && <FloatingClock session={liveSession} restore={openTimer} reload={reloadFocus} close={() => setFloating(false)}/>}
     {paletteOpen && <CommandPalette commands={commands} close={() => setPaletteOpen(false)}/>}
   </div>;
 }

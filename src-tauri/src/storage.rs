@@ -4,14 +4,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::{Local, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
-use rusqlite::{backup::Backup, params, Connection, OptionalExtension};
+use chrono::{Datelike, Local, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
+use rusqlite::{backup::Backup, params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::domain::{
     ActivityIdentity, ActivityStatistics, AppSettings, AppUsage, ClassificationRule, Dashboard,
-    ExceptionUsage, FocusState, LimitRule, NewClassificationRule, NewLimitRule, RestrictionCause,
-    RestrictionNotice, RuleChangeResult, ScheduleImport, ScheduleImportItem, ScheduleItem,
-    TargetApplication, TargetCatalog, TimelineItem, TrendPoint, TrendSeries, WebActivity,
+    ExceptionUsage, FocusState, FocusTaskInput, LimitRule, NewClassificationRule, NewLimitRule,
+    RestrictionCause, RestrictionNotice, RuleChangeResult, ScheduleImport, ScheduleImportItem,
+    ScheduleItem, TargetApplication, TargetCatalog, TimelineItem, TrendPoint, TrendSeries,
+    WebActivity,
 };
 
 fn normalize_domain(value: &str) -> String {
@@ -51,6 +52,22 @@ fn group_names(value: &str) -> impl Iterator<Item = &str> {
 fn listed_identity_matches(list: &str, identity: &str) -> bool {
     let identity = identity.to_lowercase();
     group_names(list).any(|pattern| identity.contains(&pattern.to_lowercase()))
+}
+
+fn hide_native_title(exclusions: &str, name: &str, path: &str) -> bool {
+    if exclusions.is_empty() {
+        return false;
+    }
+    if listed_identity_matches(exclusions, &format!("{name} {path}")) {
+        return true;
+    }
+    // Window text alone cannot establish the tab's domain. With a possible
+    // website exclusion, only the extension may supply filtered page titles.
+    let executable = if path.is_empty() { name } else { path };
+    crate::app_identity::is_browser(&crate::app_identity::canonical_executable(executable))
+        && group_names(exclusions).any(|pattern| {
+            !pattern.contains(['/', '\\']) && !pattern.to_ascii_lowercase().ends_with(".exe")
+        })
 }
 
 fn rule_belongs_to_group(rule: &LimitRule, group: &LimitRule) -> bool {
@@ -272,19 +289,48 @@ impl Storage {
     }
 
     pub fn backup_to(&self, destination: PathBuf) -> Result<(), String> {
-        if destination == self.path {
+        let source_path = self
+            .path
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        if destination == self.path || destination.canonicalize().is_ok_and(|p| p == source_path) {
             return Err("备份文件不能覆盖正在使用的数据库".into());
         }
-        if destination.exists() {
-            fs::remove_file(&destination).map_err(|error| error.to_string())?;
-        }
-        let source = self.connection()?;
-        let mut target = Connection::open(destination).map_err(|error| error.to_string())?;
-        let backup = Backup::new(&source, &mut target).map_err(|error| error.to_string())?;
-        backup
-            .run_to_completion(32, std::time::Duration::from_millis(20), None)
+        // Do not silently create an empty source if the live file went missing.
+        let source =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|error| error.to_string())?;
+        source
+            .prepare("SELECT started_at, ended_at FROM activity_segments")
             .map_err(|error| error.to_string())?;
-        Ok(())
+
+        // Publish only a closed, verified snapshot. Keeping the staging file in
+        // the same directory lets rename replace the old backup in one operation.
+        let stage = destination.with_file_name(format!(
+            ".kedu-backup-{}-{}.sqlite",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::File::create_new(&stage).map_err(|error| error.to_string())?;
+        let result = (|| {
+            let mut target = Connection::open(&stage).map_err(|error| error.to_string())?;
+            Backup::new(&source, &mut target)
+                .map_err(|error| error.to_string())?
+                .run_to_completion(32, std::time::Duration::from_millis(20), None)
+                .map_err(|error| error.to_string())?;
+            let check: String = target
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .map_err(|error| error.to_string())?;
+            if check != "ok" {
+                return Err(format!("备份完整性检查失败：{check}"));
+            }
+            target.close().map_err(|(_, error)| error.to_string())?;
+            fs::rename(&stage, &destination).map_err(|error| error.to_string())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&stage);
+        }
+        result
     }
 
     pub fn activity_date_range(&self) -> Result<(Option<i64>, Option<i64>), String> {
@@ -434,14 +480,15 @@ impl Storage {
         if end <= start {
             return Err("导出结束时间必须晚于开始时间".into());
         }
+        let exclusions = self.settings()?.title_exclusions;
         let connection = self.connection()?;
         let mut statement = connection
             .prepare(
-                "SELECT kind, target, title, started_at, ended_at, idle FROM (
-                    SELECT 'application' AS kind, app_name AS target, title, started_at, ended_at, idle
+                "SELECT kind, target, title, started_at, ended_at, idle, process_path FROM (
+                    SELECT 'application' AS kind, app_name AS target, title, started_at, ended_at, idle, process_path
                     FROM activity_segments WHERE ended_at >= ?1 AND started_at <= ?2
                     UNION ALL
-                    SELECT 'website', domain, title, started_at, ended_at, idle
+                    SELECT 'website', domain, title, started_at, ended_at, idle, browser_target
                     FROM web_activity_segments WHERE ended_at >= ?1 AND started_at <= ?2
                  ) ORDER BY started_at",
             )
@@ -455,13 +502,25 @@ impl Storage {
                     row.get::<_, i64>(3)?,
                     row.get::<_, i64>(4)?,
                     row.get::<_, i64>(5)? != 0,
+                    row.get::<_, String>(6)?,
                 ))
             })
             .map_err(|error| error.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())?;
         let mut csv = String::from("\u{feff}类型,目标,标题,开始时间,结束时间,有效秒数,闲置\r\n");
-        for (kind, target, title, row_start, row_end, idle) in rows {
+        for (kind, target, mut title, row_start, row_end, idle, process) in rows {
+            // Apply the current policy to legacy rows without rewriting history.
+            let hidden = if kind == "website" {
+                !exclusions.is_empty()
+                    && (listed_identity_matches(&exclusions, &target)
+                        || listed_identity_matches(&exclusions, &process))
+            } else {
+                hide_native_title(&exclusions, &target, &process)
+            };
+            if hidden {
+                title.clear();
+            }
             let clipped_start = row_start.max(start);
             let clipped_end = row_end.min(end);
             let started = Utc
@@ -679,6 +738,7 @@ impl Storage {
             )
             .map_err(|error| error.to_string())?;
         focus_engine::migrate(&transaction, version)?;
+        normalize_schedule_dates(&transaction)?;
         web_recording::migrate(&transaction)?;
         limit_reminders::migrate(&transaction)?;
         category_management::migrate(&transaction, version)?;
@@ -696,8 +756,11 @@ impl Storage {
         let now = Utc::now().timestamp_millis();
         let mut activity = activity.clone();
         let settings = self.settings()?;
-        let identity = format!("{} {}", activity.app_name, activity.process_path);
-        if listed_identity_matches(&settings.title_exclusions, &identity) {
+        if hide_native_title(
+            &settings.title_exclusions,
+            &activity.app_name,
+            &activity.process_path,
+        ) {
             activity.title.clear();
         }
         let mut connection = self.connection()?;
@@ -2120,45 +2183,48 @@ impl Storage {
         date: String,
         schedule: ScheduleImport,
     ) -> Result<Vec<ScheduleItem>, String> {
-        NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-            .map_err(|_| "日期格式必须是 YYYY-MM-DD".to_string())?;
+        self.import_schedule_with_tasks(date, schedule, &[])
+    }
+
+    pub fn import_schedule_with_tasks(
+        &self,
+        date: String,
+        schedule: ScheduleImport,
+        create_task_indices: &[usize],
+    ) -> Result<Vec<ScheduleItem>, String> {
+        let day = parse_schedule_date(&date)?;
+        let date = day.to_string();
         if schedule.name.trim().is_empty() {
             return Err("日程名称不能为空".into());
         }
         if schedule.items.is_empty() || schedule.items.len() > 48 {
             return Err("日程必须包含 1 到 48 个时段".into());
         }
-        let mut validated = Vec::with_capacity(schedule.items.len());
-        for item in schedule.items {
-            if item.label.trim().is_empty() {
-                return Err("时段名称不能为空".into());
-            }
-            let time = NaiveTime::parse_from_str(&item.start, "%H:%M")
-                .map_err(|_| format!("无效开始时间：{}", item.start))?;
-            if !(1..=720).contains(&item.duration_minutes) {
-                return Err("时段长度必须在 1 到 720 分钟之间".into());
-            }
-            if item.mode != "normal" && item.mode != "strict" {
-                return Err("日程模式只能是 normal 或 strict".into());
-            }
-            validated.push((
-                item.label.trim().to_string(),
-                time.hour() as i64 * 60 + time.minute() as i64,
-                item.duration_minutes,
-                item.mode,
-                item.task_id,
-            ));
+        let create: BTreeSet<_> = create_task_indices.iter().copied().collect();
+        if create.len() != create_task_indices.len()
+            || create.iter().any(|&index| index >= schedule.items.len())
+        {
+            return Err("待新建任务的时段位置无效".into());
         }
-        validated.sort_unstable_by_key(|item| item.1);
+        let mut validated = Vec::with_capacity(schedule.items.len());
+        for (index, item) in schedule.items.into_iter().enumerate() {
+            let start = schedule_start_minute(&item)?;
+            let create_task = create.contains(&index);
+            if create_task && item.task_id.is_some() {
+                return Err("同一时段不能同时新建和关联已有任务".into());
+            }
+            validated.push((start, item, create_task));
+        }
+        validated.sort_unstable_by_key(|(start, _, _)| *start);
         if validated
             .windows(2)
-            .any(|pair| pair[1].1 < pair[0].1 + pair[0].2)
+            .any(|pair| pair[1].0 < pair[0].0 + pair[0].1.duration_minutes)
         {
             return Err("日程时段不能互相重叠".into());
         }
         let mut connection = self.connection()?;
         let transaction = connection
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         transaction
             .execute(
@@ -2166,14 +2232,28 @@ impl Storage {
                 params![date],
             )
             .map_err(|error| error.to_string())?;
-        for (label, start_minute, duration, mode, task_id) in validated {
-            if let Some(task_id) = task_id {
-                let exists: bool = transaction.query_row("SELECT EXISTS(SELECT 1 FROM focus_tasks WHERE id=?1 AND deleted_at IS NULL)",
-                    params![task_id], |row| row.get(0)).map_err(|e|e.to_string())?;
-                if !exists {
-                    return Err("关联的任务不存在，请重新选择".into());
-                }
+        let now = Utc::now().timestamp_millis();
+        for (start_minute, item, create_task) in validated {
+            if !create_task && matches_started_schedule(&transaction, &date, start_minute, &item)? {
+                continue;
             }
+            check_schedule_overlap(&transaction, day, start_minute, item.duration_minutes, None)?;
+            validate_schedule_task(&transaction, item.task_id)?;
+            let task_id = if create_task {
+                Some(focus_engine::insert_focus_task(
+                    &transaction,
+                    &FocusTaskInput {
+                        id: None,
+                        name: item.label.trim().to_string(),
+                        timer_kind: "countdown".into(),
+                        duration_minutes: item.duration_minutes,
+                        mode: item.mode.clone(),
+                    },
+                    now,
+                )?)
+            } else {
+                item.task_id
+            };
             transaction
                 .execute(
                     "INSERT INTO scheduled_focus
@@ -2182,50 +2262,23 @@ impl Storage {
                     params![
                         date,
                         schedule.name.trim(),
-                        label,
+                        item.label.trim(),
                         start_minute,
-                        duration,
-                        mode,
+                        item.duration_minutes,
+                        item.mode,
                         task_id
                     ],
                 )
                 .map_err(|error| error.to_string())?;
         }
+        let items = read_schedule(&transaction, &date)?;
         transaction.commit().map_err(|error| error.to_string())?;
-        self.list_schedule(date)
+        Ok(items)
     }
 
     pub fn list_schedule(&self, date: String) -> Result<Vec<ScheduleItem>, String> {
-        NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-            .map_err(|_| "日期格式必须是 YYYY-MM-DD".to_string())?;
-        let connection = self.connection()?;
-        let mut statement = connection
-            .prepare(
-                "SELECT id, date, source_name, label, start_minute, duration_minutes,
-                        mode, enabled, started_focus_id, task_id
-                 FROM scheduled_focus WHERE date = ?1 ORDER BY start_minute, id",
-            )
-            .map_err(|error| error.to_string())?;
-        let items = statement
-            .query_map(params![date], |row| {
-                let minute = row.get::<_, i64>(4)?;
-                Ok(ScheduleItem {
-                    id: row.get(0)?,
-                    date: row.get(1)?,
-                    source_name: row.get(2)?,
-                    label: row.get(3)?,
-                    start: format!("{:02}:{:02}", minute / 60, minute % 60),
-                    duration_minutes: row.get(5)?,
-                    mode: row.get(6)?,
-                    enabled: row.get::<_, i64>(7)? != 0,
-                    started: row.get::<_, Option<i64>>(8)?.is_some(),
-                    task_id: row.get(9)?,
-                })
-            })
-            .map_err(|error| error.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| error.to_string())?;
-        Ok(items)
+        let date = parse_schedule_date(&date)?.to_string();
+        read_schedule(&self.connection()?, &date)
     }
 
     pub fn save_schedule_item(
@@ -2234,48 +2287,17 @@ impl Storage {
         date: String,
         item: ScheduleImportItem,
     ) -> Result<ScheduleItem, String> {
-        NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-            .map_err(|_| "日期格式必须是 YYYY-MM-DD".to_string())?;
-        if item.label.trim().is_empty() {
-            return Err("时段名称不能为空".into());
-        }
-        let time = NaiveTime::parse_from_str(&item.start, "%H:%M")
-            .map_err(|_| "开始时间格式必须是 HH:MM".to_string())?;
-        if !(1..=720).contains(&item.duration_minutes) {
-            return Err("时段长度必须在 1 到 720 分钟之间".into());
-        }
-        if item.mode != "normal" && item.mode != "strict" {
-            return Err("日程模式只能是 normal 或 strict".into());
-        }
-        let start_minute = time.hour() as i64 * 60 + time.minute() as i64;
-        let connection = self.connection()?;
-        if let Some(task_id) = item.task_id {
-            let exists: bool = connection
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM focus_tasks WHERE id=?1 AND deleted_at IS NULL)",
-                    params![task_id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            if !exists {
-                return Err("关联的任务不存在，请重新选择".into());
-            }
-        }
-        let overlaps = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM scheduled_focus
-                 WHERE date=?1 AND id != COALESCE(?2, -1)
-                   AND start_minute < ?3 AND start_minute + duration_minutes > ?4)",
-                params![date, id, start_minute + item.duration_minutes, start_minute],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(|error| error.to_string())?
-            != 0;
-        if overlaps {
-            return Err("这个时段与现有日程重叠".into());
-        }
+        let day = parse_schedule_date(&date)?;
+        let date = day.to_string();
+        let start_minute = schedule_start_minute(&item)?;
+        let mut connection = self.connection()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        validate_schedule_task(&transaction, item.task_id)?;
+        check_schedule_overlap(&transaction, day, start_minute, item.duration_minutes, id)?;
         let item_id = if let Some(id) = id {
-            let changed = connection
+            let changed = transaction
                 .execute(
                     "UPDATE scheduled_focus SET date=?1, source_name='手动安排', label=?2,
                      start_minute=?3, duration_minutes=?4, mode=?5,task_id=?7
@@ -2296,7 +2318,7 @@ impl Storage {
             }
             id
         } else {
-            connection
+            transaction
                 .execute(
                     "INSERT INTO scheduled_focus
                      (date, source_name, label, start_minute, duration_minutes, mode,task_id)
@@ -2311,12 +2333,14 @@ impl Storage {
                     ],
                 )
                 .map_err(|error| error.to_string())?;
-            connection.last_insert_rowid()
+            transaction.last_insert_rowid()
         };
-        self.list_schedule(date)?
+        let saved = read_schedule(&transaction, &date)?
             .into_iter()
             .find(|entry| entry.id == item_id)
-            .ok_or_else(|| "无法读取保存后的日程".into())
+            .ok_or("无法读取保存后的日程")?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(saved)
     }
 
     pub fn delete_schedule_item(&self, id: i64) -> Result<(), String> {
@@ -2334,18 +2358,20 @@ impl Storage {
     }
 
     pub fn set_schedule_item_enabled(&self, id: i64, enabled: bool) -> Result<(), String> {
-        self.connection()?
+        let changed = self.connection()?
             .execute(
                 "UPDATE scheduled_focus SET enabled = ?1 WHERE id = ?2 AND started_focus_id IS NULL",
                 params![enabled as i64, id],
             )
             .map_err(|error| error.to_string())?;
+        if changed == 0 {
+            return Err("已开始或不存在的日程不能更改启用状态".into());
+        }
         Ok(())
     }
 
     pub fn set_schedule_day_enabled(&self, date: String, enabled: bool) -> Result<(), String> {
-        NaiveDate::parse_from_str(&date, "%Y-%m-%d")
-            .map_err(|_| "日期格式必须是 YYYY-MM-DD".to_string())?;
+        let date = parse_schedule_date(&date)?.to_string();
         self.connection()?
             .execute(
                 "UPDATE scheduled_focus SET enabled = ?1
@@ -2400,9 +2426,161 @@ impl Storage {
         Ok(warnings)
     }
 
+    #[cfg(test)]
     pub fn activate_due_schedule(&self) -> Result<Option<FocusState>, String> {
         self.activate_due_schedule_at(Utc::now().timestamp_millis())
     }
+}
+
+fn parse_schedule_date(date: &str) -> Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .ok()
+        .filter(|value| (1..=9999).contains(&value.year()))
+        .ok_or_else(|| "日期格式必须是 YYYY-MM-DD".into())
+}
+
+fn normalize_schedule_dates(connection: &Connection) -> Result<(), String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT date FROM scheduled_focus WHERE date NOT GLOB
+              '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'",
+        )
+        .map_err(|error| error.to_string())?;
+    let old_dates = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    for old_date in old_dates {
+        if let Ok(date) = parse_schedule_date(&old_date) {
+            connection
+                .execute(
+                    "UPDATE scheduled_focus SET date = ?1 WHERE date = ?2",
+                    params![date.to_string(), old_date],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn schedule_start_minute(item: &ScheduleImportItem) -> Result<i64, String> {
+    if item.label.trim().is_empty() {
+        return Err("时段名称不能为空".into());
+    }
+    let time = NaiveTime::parse_from_str(&item.start, "%H:%M")
+        .map_err(|_| format!("无效开始时间：{}，请使用 HH:MM", item.start))?;
+    if !(1..=720).contains(&item.duration_minutes) {
+        return Err("时段长度必须在 1 到 720 分钟之间".into());
+    }
+    if !matches!(item.mode.as_str(), "normal" | "strict") {
+        return Err("日程模式只能是 normal 或 strict".into());
+    }
+    Ok(i64::from(time.hour()) * 60 + i64::from(time.minute()))
+}
+
+fn validate_schedule_task(connection: &Connection, task_id: Option<i64>) -> Result<(), String> {
+    if let Some(task_id) = task_id {
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM focus_tasks WHERE id=?1 AND deleted_at IS NULL)",
+                [task_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !exists {
+            return Err("关联的任务不存在，请重新选择".into());
+        }
+    }
+    Ok(())
+}
+
+fn matches_started_schedule(
+    connection: &Connection,
+    date: &str,
+    start_minute: i64,
+    item: &ScheduleImportItem,
+) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheduled_focus
+             WHERE date = ?1 AND started_focus_id IS NOT NULL AND start_minute = ?2
+               AND duration_minutes = ?3 AND label = ?4 AND mode = ?5 AND task_id IS ?6)",
+            params![
+                date,
+                start_minute,
+                item.duration_minutes,
+                item.label.trim(),
+                item.mode,
+                item.task_id
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn check_schedule_overlap(
+    connection: &Connection,
+    date: NaiveDate,
+    start_minute: i64,
+    duration_minutes: i64,
+    excluded_id: Option<i64>,
+) -> Result<(), String> {
+    // A slot is at most 12 hours. Only the prior, current and next dates can overlap.
+    let overlaps: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheduled_focus WHERE id IS NOT ?4 AND (
+                 (date = ?1 AND start_minute < ?6 AND start_minute + duration_minutes > ?5)
+                 OR (date = ?2 AND start_minute + duration_minutes > ?5 + 1440)
+                 OR (date = ?3 AND start_minute < ?6 - 1440)
+             ))",
+            params![
+                date.to_string(),
+                date.pred_opt().map(|day| day.to_string()),
+                date.succ_opt().map(|day| day.to_string()),
+                excluded_id,
+                start_minute,
+                start_minute + duration_minutes,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if overlaps {
+        return Err("这个时段与现有日程重叠".into());
+    }
+    Ok(())
+}
+
+fn read_schedule(connection: &Connection, date: &str) -> Result<Vec<ScheduleItem>, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id, date, source_name, label, start_minute, duration_minutes,
+                    mode, enabled, started_focus_id, task_id
+             FROM scheduled_focus WHERE date = ?1 ORDER BY start_minute, id",
+        )
+        .map_err(|error| error.to_string())?;
+    let items = statement
+        .query_map([date], |row| {
+            let minute = row.get::<_, i64>(4)?;
+            let started_focus_id = row.get::<_, Option<i64>>(8)?;
+            Ok(ScheduleItem {
+                id: row.get(0)?,
+                date: row.get(1)?,
+                source_name: row.get(2)?,
+                label: row.get(3)?,
+                start: format!("{:02}:{:02}", minute / 60, minute % 60),
+                duration_minutes: row.get(5)?,
+                mode: row.get(6)?,
+                enabled: row.get::<_, i64>(7)? != 0,
+                started: started_focus_id.is_some(),
+                started_focus_id,
+                task_id: row.get(9)?,
+            })
+        })
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok(items)
 }
 
 #[cfg(test)]
@@ -2641,6 +2819,225 @@ mod tests {
         assert_eq!(updated.mode, "strict");
         storage.delete_schedule_item(saved.id).unwrap();
         assert!(storage.list_schedule(date).unwrap().is_empty());
+    }
+
+    fn schedule_item(label: &str, start: &str, duration_minutes: i64) -> ScheduleImportItem {
+        ScheduleImportItem {
+            label: label.into(),
+            start: start.into(),
+            duration_minutes,
+            mode: "normal".into(),
+            task_id: None,
+        }
+    }
+
+    #[test]
+    fn schedule_save_and_import_check_both_sides_of_midnight() {
+        let storage = temporary_storage("schedule-midnight-conflicts");
+        let previous = "2026-03-02";
+        let next = "2026-03-03";
+        let early = storage
+            .save_schedule_item(None, next.into(), schedule_item("晨间", "00:20", 25))
+            .unwrap();
+        storage.set_schedule_item_enabled(early.id, false).unwrap();
+        assert!(storage
+            .save_schedule_item(None, previous.into(), schedule_item("重叠", "23:50", 31))
+            .unwrap_err()
+            .contains("重叠"));
+
+        let late = storage
+            .save_schedule_item(None, previous.into(), schedule_item("深夜", "23:50", 30))
+            .unwrap();
+        assert!(storage
+            .save_schedule_item(
+                Some(early.id),
+                next.into(),
+                schedule_item("提早", "00:19", 25)
+            )
+            .unwrap_err()
+            .contains("重叠"));
+        assert!(storage
+            .import_schedule(
+                previous.into(),
+                ScheduleImport {
+                    name: "替换".into(),
+                    items: vec![schedule_item("重叠", "23:59", 30)],
+                },
+            )
+            .unwrap_err()
+            .contains("重叠"));
+        assert_eq!(
+            storage.list_schedule(previous.into()).unwrap()[0].id,
+            late.id
+        );
+        let unchanged = storage.list_schedule(next.into()).unwrap();
+        assert_eq!(unchanged[0].start, "00:20");
+        assert!(!unchanged[0].enabled);
+    }
+
+    #[test]
+    fn schedule_reimport_retains_started_rows_and_rejects_conflicts() {
+        let storage = temporary_storage("schedule-started-reimport");
+        let date = "2026-03-02";
+        let original = schedule_item("已开始的时段", "09:00", 30);
+        let saved = storage
+            .save_schedule_item(None, date.into(), original.clone())
+            .unwrap();
+        let timestamp = Local
+            .with_ymd_and_hms(2026, 3, 2, 9, 0, 0)
+            .earliest()
+            .unwrap()
+            .timestamp_millis();
+        let focus = storage
+            .activate_due_schedule_at(timestamp)
+            .unwrap()
+            .unwrap();
+        let items = storage
+            .import_schedule(
+                date.into(),
+                ScheduleImport {
+                    name: "重导".into(),
+                    items: vec![original, schedule_item("后续", "09:30", 30)],
+                },
+            )
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, saved.id);
+        assert_eq!(items[0].started_focus_id, Some(focus.id));
+        assert_eq!(
+            serde_json::to_value(&items[0]).unwrap()["startedFocusId"],
+            focus.id
+        );
+        assert!(!items[1].started);
+        assert!(storage
+            .import_schedule(
+                date.into(),
+                ScheduleImport {
+                    name: "冲突".into(),
+                    items: vec![schedule_item("别的安排", "09:20", 30)],
+                },
+            )
+            .unwrap_err()
+            .contains("重叠"));
+
+        assert!(storage.set_schedule_item_enabled(saved.id, false).is_err());
+        storage
+            .set_schedule_day_enabled(date.into(), false)
+            .unwrap();
+        let items = storage.list_schedule(date.into()).unwrap();
+        assert_eq!(items[1].label, "后续");
+        assert!(items[0].enabled);
+        assert!(!items[1].enabled);
+    }
+
+    #[test]
+    fn schedule_import_creates_tasks_atomically_in_original_input_order() {
+        let storage = temporary_storage("schedule-import-atomic-tasks");
+        let date = "2026-03-02";
+        let existing = storage
+            .save_schedule_item(None, date.into(), schedule_item("原日程", "08:00", 20))
+            .unwrap();
+        let bad_import = ScheduleImport {
+            name: "导入失败".into(),
+            items: vec![
+                schedule_item("新建任务", "09:00", 30),
+                ScheduleImportItem {
+                    task_id: Some(999),
+                    ..schedule_item("引用不存在的任务", "10:00", 30)
+                },
+            ],
+        };
+        for indices in [&[0][..], &[0, 0], &[2], &[1]] {
+            assert!(storage
+                .import_schedule_with_tasks(date.into(), bad_import.clone(), indices)
+                .is_err());
+            assert!(storage.list_focus_tasks().unwrap().is_empty());
+            assert_eq!(
+                storage.list_schedule(date.into()).unwrap()[0].id,
+                existing.id
+            );
+        }
+
+        let items = storage
+            .import_schedule_with_tasks(
+                date.into(),
+                ScheduleImport {
+                    name: "按预览提交".into(),
+                    items: vec![
+                        ScheduleImportItem {
+                            mode: "strict".into(),
+                            ..schedule_item("先输入的任务", "15:00", 45)
+                        },
+                        schedule_item("后输入的时段", "09:00", 30),
+                    ],
+                },
+                &[0],
+            )
+            .unwrap();
+        let tasks = storage.list_focus_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].timer_kind, "countdown");
+        assert_eq!(tasks[0].mode, "strict");
+        assert_eq!(tasks[0].duration_minutes, 45);
+        assert_eq!(tasks[0].name, "先输入的任务");
+        assert_eq!(items[0].task_id, None);
+        assert_eq!(items[1].task_id, Some(tasks[0].id));
+    }
+
+    #[test]
+    fn schedule_dates_are_canonical_for_new_and_existing_rows() {
+        let storage = temporary_storage("schedule-date-normalization");
+        let saved = storage
+            .save_schedule_item(
+                None,
+                "2026-3-2".into(),
+                schedule_item("原日程", "09:00", 20),
+            )
+            .unwrap();
+        assert_eq!(saved.date, "2026-03-02");
+        assert_eq!(
+            storage.list_schedule("2026-3-2".into()).unwrap()[0].id,
+            saved.id
+        );
+        assert!(storage.list_schedule("2026-02-30".into()).is_err());
+
+        storage
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE scheduled_focus SET date='2026-3-2' WHERE id=?1",
+                [saved.id],
+            )
+            .unwrap();
+        let reopened = Storage::new(storage.path.clone()).unwrap();
+        assert_eq!(
+            reopened.list_schedule("2026-03-02".into()).unwrap()[0].id,
+            saved.id
+        );
+    }
+
+    #[test]
+    fn concurrent_schedule_saves_cannot_both_reserve_the_same_time() {
+        use std::sync::{Arc, Barrier};
+
+        let storage = temporary_storage("schedule-concurrent-save");
+        let barrier = Arc::new(Barrier::new(2));
+        let handles = ["09:00", "09:10"].map(|time| {
+            let storage = storage.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                storage.save_schedule_item(None, "2026-03-02".into(), schedule_item(time, time, 30))
+            })
+        });
+        let results = handles.map(|handle| handle.join().unwrap());
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results
+            .into_iter()
+            .find_map(Result::err)
+            .unwrap()
+            .contains("重叠"));
+        assert_eq!(storage.list_schedule("2026-03-02".into()).unwrap().len(), 1);
     }
 
     #[test]
@@ -3318,6 +3715,32 @@ mod tests {
                 .sum::<i64>(),
             60_000
         );
+    }
+
+    #[test]
+    fn backup_replaces_a_previous_snapshot_only_after_success() {
+        let storage = temporary_storage("backup-replace");
+        let destination = storage.path.with_extension("backup.sqlite");
+        storage.backup_to(destination.clone()).unwrap();
+        let original = fs::read(&destination).unwrap();
+        let missing = Storage {
+            path: storage.path.with_extension("missing.sqlite"),
+        };
+        assert!(missing.backup_to(destination.clone()).is_err());
+        assert!(!missing.path.exists());
+        assert_eq!(fs::read(&destination).unwrap(), original);
+        assert!(storage.backup_to(storage.path.clone()).is_err());
+
+        let mut settings = storage.settings().unwrap();
+        settings.idle_minutes = 17;
+        storage.update_settings(settings).unwrap();
+        storage.backup_to(destination.clone()).unwrap();
+        let saved = Storage {
+            path: destination.clone(),
+        };
+        assert_eq!(saved.settings().unwrap().idle_minutes, 17);
+        fs::remove_file(destination).unwrap();
+        fs::remove_file(storage.path).unwrap();
     }
 
     #[test]

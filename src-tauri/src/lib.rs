@@ -15,6 +15,8 @@ mod focus_guard;
 mod focus_runtime;
 mod focus_statistics_commands;
 mod limit_commands;
+mod mini_status;
+mod mini_window;
 mod platform;
 mod storage;
 mod timeline_commands;
@@ -43,6 +45,7 @@ pub struct AppState {
     storage: Storage,
     health: Arc<Mutex<domain::RuntimeStatus>>,
     pending_restriction: Mutex<Option<(i64, domain::RestrictionNotice)>>,
+    window_transition: tauri::async_runtime::Mutex<()>,
 }
 
 fn system_uses_dark_theme() -> bool {
@@ -68,9 +71,9 @@ fn startup_appearance(preference: &str, system_dark: bool) -> (Option<Theme>, Co
     };
     // Matches --kd-bg so the window never flashes another colour while loading.
     let color = if dark {
-        Color(22, 22, 24, 255)
+        Color(17, 20, 32, 255)
     } else {
-        Color(245, 245, 247, 255)
+        Color(246, 247, 252, 255)
     };
     let native_theme = if preference == "system" {
         None
@@ -82,17 +85,10 @@ fn startup_appearance(preference: &str, system_dark: bool) -> (Option<Theme>, Co
     (native_theme, color)
 }
 
-fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    let preference = app
-        .state::<AppState>()
-        .storage
-        .theme()
-        .unwrap_or_else(|_| "light".into());
-    let accent = app
-        .state::<AppState>()
-        .storage
-        .accent()
-        .unwrap_or_else(|_| "blue".into());
+fn window_appearance(app: &AppHandle) -> (Option<Theme>, Color, String) {
+    let state = app.state::<AppState>();
+    let preference = state.storage.theme().unwrap_or_else(|_| "light".into());
+    let accent = state.storage.accent().unwrap_or_else(|_| "blue".into());
     let (native_theme, background) = startup_appearance(&preference, system_uses_dark_theme());
     // Seed the synchronous page initializer from the database before any UI script runs.
     let initialization = format!(
@@ -100,6 +96,11 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         serde_json::to_string(&preference).expect("theme is a string"),
         serde_json::to_string(&accent).expect("accent is a string")
     );
+    (native_theme, background, initialization)
+}
+
+fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let (native_theme, background, initialization) = window_appearance(app);
     WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("刻度")
         .inner_size(1240.0, 800.0)
@@ -112,18 +113,12 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 }
 
 fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-        return;
-    }
-    match create_main_window(app) {
-        Ok(window) => {
-            let _ = window.set_focus();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = mini_window::restore_main_window(app).await {
+            eprintln!("unable to open main window: {error}");
         }
-        Err(error) => eprintln!("unable to open main window: {error}"),
-    }
+    });
 }
 
 fn start_activity_tracker(
@@ -154,17 +149,6 @@ fn start_activity_tracker(
                             .show();
                     }
                 }
-            }
-            if let Ok(Some(focus)) = storage.activate_due_schedule() {
-                if !test_mode {
-                    let _ = app
-                        .notification()
-                        .builder()
-                        .title("专注已开始")
-                        .body(format!("“{}”的限制已经生效", focus.label))
-                        .show();
-                }
-                let _ = app.emit("focus-started", focus);
             }
             if let Ok(Some(focus)) = storage.active_focus().map(|focus| {
                 focus.filter(|focus| focus.status == "focusing" && focus.timer_kind == "countdown")
@@ -356,6 +340,7 @@ pub fn run() {
                 storage: storage.clone(),
                 health: health.clone(),
                 pending_restriction: Mutex::new(None),
+                window_transition: tauri::async_runtime::Mutex::new(()),
             });
             focus_runtime::start(storage.clone(), app.handle().clone(), test_mode);
             bridge::start(storage.clone());
@@ -385,7 +370,7 @@ pub fn run() {
                     "show" => {
                         show_main_window(app);
                     }
-                    "quit" => app.exit(0),
+                    "quit" => mini_window::quit(app),
                     _ => {}
                 })
                 .build(app)?;
@@ -397,7 +382,11 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.destroy();
+                if window.label() == mini_window::LABEL {
+                    mini_window::dismiss(window.app_handle());
+                } else {
+                    let _ = window.destroy();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -407,6 +396,9 @@ pub fn run() {
             app_updates::download_app_update,
             #[cfg(windows)]
             app_updates::install_app_update,
+            mini_window::open_mini_window,
+            mini_window::restore_main_window,
+            mini_status::get_mini_status,
             timeline_commands::get_timeline_workspace,
             timeline_commands::annotate_timeline,
             timeline_commands::undo_timeline_annotation,

@@ -4,6 +4,9 @@ import { listFocusRecords, queryFocusStatistics, type FocusDistribution, type Fo
 import { usePolledQuery } from "./hooks/usePolledQuery";
 import { dateFromKey, rangeBounds, shiftDate, statisticalDateKey } from "./statisticsDates";
 import { chartColor, seriesPalette, useTheme } from "./theme";
+import { useTodoPreferences } from "./focusTodos";
+import { clockTime } from "./format";
+import { Icon } from "./components/Icon";
 import "./FocusStatistics.css";
 
 type Range = "day" | "week" | "month" | "custom";
@@ -63,6 +66,8 @@ function FocusRecords({ bounds, tasks, initialTask, close }: { bounds: FocusStat
 }
 
 export function FocusStatistics({ refreshKey }: { refreshKey?: string | number }) {
+  const prefs = useTodoPreferences();
+  const [history, setHistory] = useState(false);
   const [hour, setHour] = useState<number | null>(null), [settingsError, setSettingsError] = useState("");
   const [today, setToday] = useState(() => statisticalDateKey(0));
   const [selected, setSelected] = useState<string | null>(null), [range, setRange] = useState<Range>("day");
@@ -91,7 +96,48 @@ export function FocusStatistics({ refreshKey }: { refreshKey?: string | number }
   const rangeLabel = range === "day" ? (endpoint === today ? "今日专注" : "当日专注") : "所选时段";
   const hoveredTask = data?.distribution.find(item => item.key === hovered);
   const changeRange = (next: Range) => { setRange(next); setHovered(null); };
+  if (!history) {
+    const segments = (data?.distribution ?? []).filter(row => row.milliseconds > 0).map(row => ({
+      ...row, color: chartColor(row.taskId ? prefs.color(row.taskId) : identityColor(row.key), resolved),
+    }));
+    return <section className="kd-card fs-day" aria-label="专注统计" data-testid="focus-statistics">
+      <header>
+        <h2>今日专注</h2><span>{shortDate.format(bounds.start)}</span>
+        <button className="fc-link" onClick={() => setHistory(true)}>历史统计<Icon name="chevronRight" size={15}/></button>
+      </header>
+      {settingsError || error ? <div className="fs-query-state" role="alert">
+        <p>{settingsError || error}</p><button onClick={settingsError ? loadSettings : reload}>重试</button>
+      </div> : state !== "ready" || !data ? <p className="fs-query-state" role="status">正在读取记录…</p> : <>
+        <div className="fs-today-total"><strong>{exactDuration(data.range.milliseconds)}</strong>完成 {data.range.completedCount} 轮</div>
+        {!!segments.length && <>
+          <div className="fs-strip" aria-hidden="true">{segments.map(row =>
+            <i key={row.key} style={{ background: row.color, flexGrow: row.milliseconds }}/>)}</div>
+          <div className="fs-legend">{segments.map(row =>
+            <button key={row.key} className="fs-legend-item" onClick={() => setRecordsTask(row.key)}>
+              <i style={{ background: row.color }}/><span>{row.label}</span>{exactDuration(row.milliseconds)}
+            </button>)}
+          </div>
+        </>}
+        <header className="fs-day-records"><h2>专注记录</h2>
+          {data.records.total > 0 && <button className="fc-link" onClick={() => setRecordsTask("")}>
+            查看全部<Icon name="chevronRight" size={15}/></button>}
+        </header>
+        {data.records.items.length ? <ul>{data.records.items.map(item =>
+          <li key={item.id} title={fullDate.format(item.startedAt) + " – " + fullDate.format(item.completedAt)}>
+            <time>{clockTime(item.startedAt)}</time><b>{item.label}</b>
+            <span>{item.timerKind === "countup" ? "正计时" : "倒计时"}
+              {item.pauseMilliseconds > 0 && " · 暂停 " + exactDuration(item.pauseMilliseconds)}
+              {item.rangeMilliseconds !== item.milliseconds && " · 跨日，仅计今日"}</span>
+            <strong>{exactDuration(item.rangeMilliseconds)}</strong>
+          </li>)}</ul> : <p className="fs-query-state">今天还没有完成的专注</p>}
+        {recordsTask !== null && <FocusRecords bounds={bounds} tasks={data.distribution} initialTask={recordsTask} close={() => setRecordsTask(null)}/>}
+      </>}
+    </section>;
+  }
   return <section className="fs-workspace" aria-label="专注统计" data-testid="focus-statistics">
+    <div><button className="fc-link" onClick={() => {
+      setSelected(null); changeRange("day"); setHistory(false);
+    }}><Icon name="chevronLeft" size={16}/>今日专注</button></div>
     {settingsError ? <div className="fs-query-state" role="alert"><p>{settingsError}</p><button type="button" onClick={loadSettings}>重试</button></div> : <>
       <div className="fs-cumulative"><h2>累计专注</h2><div className="fs-metrics"><div><span>次数</span><strong>{data ? numberText.format(data.total.completedCount) : "—"}<small>次</small></strong></div><div><span>时长</span>{data ? <Duration milliseconds={data.total.milliseconds}/> : <strong>—</strong>}</div><div><span tabIndex={0} title={data?.total.daysCount ? `从首次专注至今天，共 ${data.total.daysCount} 天（包含没有专注的日期），按每日换日点划分。` : "完成专注后计算日均时长"} aria-label={data?.total.daysCount ? `日均时长，按首次专注至今天共${data.total.daysCount}天计算，包含没有专注的日期` : "日均时长"}>日均时长 ⓘ</span>{data ? <Duration milliseconds={data.total.averageMilliseconds}/> : <strong>—</strong>}</div></div></div>
       <div className="fs-period-toolbar"><RangeTabs value={range} setValue={changeRange}/>{range !== "custom" ? <div className="fs-date-nav"><button type="button" aria-label="上一段专注统计" onClick={() => shift(-1)}>‹</button><label><span className="visually-hidden">专注统计日期</span><input type="date" value={endpoint} max={today} onChange={event => { if (event.target.value && event.target.value <= today) setSelected(event.target.value); }}/></label><button type="button" aria-label="下一段专注统计" disabled={endpoint >= today} onClick={() => shift(1)}>›</button><button type="button" onClick={() => setSelected(null)}>今天</button></div> : <div className="fs-custom-dates"><label><span className="visually-hidden">专注统计开始日期</span><input type="date" value={customStart} max={customEnd < today ? customEnd : today} onChange={event => setCustomStart(event.target.value)}/></label><span>—</span><label><span className="visually-hidden">专注统计结束日期</span><input type="date" value={customEnd} min={customStart} max={today} onChange={event => setCustomEnd(event.target.value)}/></label></div>}</div>

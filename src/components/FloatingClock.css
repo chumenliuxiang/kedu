@@ -1,0 +1,16 @@
+.float-clock {
+  position: relative; display: grid; grid-template-columns: 1fr auto auto; align-items: center;
+  width: 100%; height: 100%; padding: 6px 8px 7px 12px; background: var(--kd-surface);
+  box-shadow: inset 0 0 0 1px var(--kd-line); overflow: hidden; font-size: 12px;
+}
+.float-clock.float-overlay {
+  position: fixed; right: 24px; bottom: 36px; z-index: 12; width: 214px; height: 86px;
+  border: 1px solid var(--kd-line); border-radius: 14px; padding: 10px 14px; box-shadow: var(--kd-shadow-pop);
+}
+.float-drag { grid-column: 1/-1; cursor: move; touch-action: none; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; color: var(--kd-muted); }
+.float-clock i { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--kd-accent); }
+.float-time { text-align: left; font: 650 23px/1.1 var(--kd-numeric); font-variant-numeric: tabular-nums; color: var(--kd-ink); }
+.float-control { width: 27px; height: 27px; border-radius: 7px; display: grid; place-items: center; color: var(--kd-accent-ink); }
+.float-control:hover { background: var(--kd-accent-soft); }
+.app-shell:has(.fw-timer-workspace) .float-overlay { display: none; }
+@media(max-width:700px) { .float-clock.float-overlay { bottom: 75px; } }

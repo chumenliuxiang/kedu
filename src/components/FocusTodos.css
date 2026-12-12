@@ -1,0 +1,202 @@
+.kd-card.ft-todos {
+  --ft-gap: clamp(9px, 1.6vh, 17px);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  padding: clamp(18px, 2vw, 28px);
+  border: 1px solid var(--kd-line);
+  border-radius: 18px;
+}
+.ft-todos button, .ft-editor button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color var(--kd-fast), color var(--kd-fast);
+}
+.ft-todos button:disabled:not(.ft-select), .ft-editor button:disabled { opacity: .5; }
+.ft-todos button:focus-visible, .ft-editor button:focus-visible {
+  outline: 2px solid var(--kd-accent);
+  outline-offset: 1px;
+}
+.ft-heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: clamp(16px, 2.6vh, 28px);
+}
+.ft-heading h2 { font-size: clamp(16px, 1.4vw, 19px); font-weight: 650; }
+.ft-heading > span { color: var(--kd-muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+.ft-add, .ft-cancel {
+  color: var(--kd-accent-ink);
+  background: var(--kd-accent-soft);
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.ft-add { margin-left: auto; padding: 0 13px; min-height: 33px; gap: 5px; }
+.ft-add:hover:not(:disabled), .ft-cancel:hover:not(:disabled) { background: color-mix(in srgb, var(--kd-accent) 17%, transparent); }
+.ft-scroll, .ft-list:not([hidden]) { display: flex; flex-direction: column; gap: var(--ft-gap); }
+.ft-scroll {
+  container-type: size;
+  min-height: 0;
+  flex: 1;
+  padding: 2px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.ft-list { flex: none; }
+.ft-row {
+  --ft-fill: color-mix(in srgb, var(--todo-color) 7%, var(--kd-surface));
+  --ft-action: color-mix(in srgb, var(--todo-color) 68%, var(--kd-ink));
+  --ft-solid: color-mix(in srgb, var(--todo-color) 89%, #13152e);
+  --ft-muted: color-mix(in srgb, var(--kd-muted) 84%, var(--kd-ink));
+  display: flex;
+  align-items: center;
+  gap: clamp(10px, 1vw, 17px);
+  /* Five pending rows and a disclosure fit before the list needs to scroll. */
+  height: clamp(65px, calc((100cqh - 37px) / 5 - var(--ft-gap)), 113px);
+  padding: 0 clamp(12px, 1.3vw, 22px) 0 clamp(11px, 1.2vw, 20px);
+  border-radius: 14px;
+  background: var(--ft-fill);
+  transition: background-color var(--kd-fast);
+}
+.ft-row:hover { background: color-mix(in srgb, var(--todo-color) 4%, var(--ft-fill)); }
+.ft-row.is-selected {
+  background: color-mix(in srgb, var(--todo-color) 3%, var(--ft-fill));
+  box-shadow: inset 0 0 0 1.4px color-mix(in srgb, var(--todo-color) 56%, var(--kd-surface));
+}
+.ft-check { flex: none; width: 25px; height: 30px; border-radius: 15px; }
+.ft-check > span {
+  display: grid; place-items: center; width: 19px; height: 19px;
+  color: white; border: 1.6px solid color-mix(in srgb, var(--todo-color) 80%, var(--kd-surface)); border-radius: 50%;
+}
+.ft-check:hover:not(:disabled) > span, .ft-check[aria-pressed="true"] > span {
+  background: var(--todo-color);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--todo-color) 12%, transparent);
+}
+.ft-todos .ft-select {
+  flex: 1;
+  min-width: 0;
+  height: calc(100% - 10px);
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  gap: clamp(5px, 1.1vh, 9px);
+  color: var(--kd-ink);
+  border-radius: var(--kd-radius-xs);
+}
+.ft-title, .ft-detail, .ft-rounds { display: flex; align-items: center; }
+.ft-title { min-width: 0; gap: 8px; }
+.ft-title b {
+  font-size: clamp(15px, 1.28vw, 18px); font-weight: 600; letter-spacing: .15px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ft-guard { flex: none; color: var(--todo-color); }
+.ft-detail { gap: 5px; color: var(--ft-muted); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ft-detail > i { width: 2px; height: 2px; border-radius: 50%; background: var(--kd-faint); opacity: .7; margin: 0 6px; }
+.ft-rounds { gap: 3px; }
+.ft-rounds svg { color: color-mix(in srgb, var(--todo-color) 50%, var(--kd-surface)); }
+.ft-rounds svg.ft-full { color: var(--todo-color); }
+.ft-rounds small { margin-left: 4px; font-size: 12px; }
+.ft-edit { width: 24px; height: 36px; color: var(--kd-muted); border-radius: 8px; }
+.ft-edit:hover:not(:disabled) { color: var(--ft-action); }
+.ft-launch {
+  flex: none; gap: 5px; min-width: 72px; height: 34px; padding: 0 12px;
+  border-radius: 18px; background: color-mix(in srgb, var(--todo-color) 12%, var(--kd-surface));
+  font-size: 13px; font-weight: 600; color: var(--ft-action);
+}
+.ft-row.is-selected .ft-launch, .ft-launch:hover:not(:disabled) { color: white; background: var(--ft-solid); }
+.ft-disclosure { gap: 6px; color: var(--kd-muted); align-self: flex-start; padding: 0 3px; flex: none; height: 36px; font-size: 13px; }
+.ft-disclosure span { margin-left: 4px; }
+.ft-disclosure:hover { color: var(--kd-ink); }
+.ft-row.is-checked { background: var(--kd-soft); box-shadow: none; }
+.ft-row.is-checked b { text-decoration: line-through; color: var(--kd-muted); }
+.ft-finished { font-size: 14px; color: var(--kd-muted); margin: 22px 0; }
+.ft-empty { display: grid; justify-items: center; gap: 8px; margin: auto; color: var(--kd-muted); text-align: center; }
+.ft-empty h3 { color: var(--kd-ink); font-size: 16px; font-weight: 600; }
+.ft-empty > span { color: var(--kd-accent-ink); background: var(--kd-accent-soft); border-radius: 18px; padding: 14px; margin-bottom: 6px; }
+html[data-color-mode="dark"] .ft-row {
+  --ft-fill: color-mix(in srgb, var(--todo-color) 14%, var(--kd-surface));
+  --ft-action: color-mix(in srgb, var(--todo-color) 50%, white);
+}
+html[data-color-mode="dark"] .ft-row:not(.is-selected) .ft-launch:not(:hover) { background: color-mix(in srgb, var(--todo-color) 20%, var(--kd-surface)); }
+
+/* Task editor */
+.ft-editor {
+  width: min(460px, 92vw); margin: auto; padding: 24px;
+  max-height: calc(100dvh - 36px); overflow: auto;
+  border-radius: 21px; border: 1px solid var(--kd-line);
+  background: var(--kd-surface); font-size: 14px;
+}
+.ft-editor::backdrop { backdrop-filter: blur(4px); }
+.ft-editor > header, .ft-field, .ft-editor footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ft-editor > header { margin-bottom: 17px; }
+.ft-editor h2 { font-size: 18px; font-weight: 650; }
+.ft-close { color: var(--kd-muted); width: 32px; height: 32px; border-radius: 8px; }
+.ft-close:hover { background: var(--kd-soft); color: var(--kd-ink); }
+dialog.ft-editor[open] .ft-fields label.ft-name { display: grid; gap: 6px; font-size: 13px; font-weight: 400; color: var(--kd-muted); }
+.ft-name input, .ft-field input[type="number"] {
+  width: 100%; border-radius: 9px; border: 1px solid var(--kd-line); box-shadow: none;
+  background: var(--kd-soft); font-size: 14px; padding: 10px 12px;
+}
+.ft-name input:focus, .ft-field input[type="number"]:focus { outline: 2px solid var(--kd-accent); outline-offset: 2px; }
+.ft-colors { display: flex; align-items: center; gap: 13px; padding-left: 3px; margin: 15px 0 5px; }
+.ft-swatch { width: 21px; height: 21px; color: white; border-radius: 50%; background: var(--todo-color); }
+.ft-swatch[aria-pressed="true"], .ft-swatch:hover { outline: 2px solid var(--todo-color); outline-offset: 2px; }
+.ft-editor .ft-swatch:focus-visible { outline-color: var(--kd-ink); outline-offset: 3px; }
+.ft-field { padding: 13px 0; border-bottom: 1px solid var(--kd-line); color: var(--kd-ink-2); }
+/* Override the shared form label grid for the editor's two-column controls. */
+dialog.ft-editor[open] .ft-fields label.ft-field {
+  display: flex; gap: 10px; color: var(--kd-ink-2); font-size: 14px; font-weight: 400;
+}
+.ft-field b { font-weight: 600; color: var(--kd-ink); }
+.ft-field small { color: var(--kd-muted); font-size: 12px; margin-left: 12px; }
+.ft-field > span:last-child { display: inline-flex; align-items: center; gap: 9px; color: var(--kd-muted); white-space: nowrap; }
+.ft-field input[type="number"] { width: 83px; padding: 6px 8px; }
+.ft-kinds { display: flex; gap: 2px; padding: 3px; background: var(--kd-soft); border-radius: 9px; }
+.ft-kind { padding: 0 14px; height: 25px; border-radius: 6px; color: var(--kd-muted); font-size: 13px; }
+.ft-kind[aria-pressed="true"] { background: var(--kd-surface-raised); color: var(--kd-accent-ink); font-weight: 600; box-shadow: 0 1px 4px var(--kd-shadow); }
+.ft-presets { display: flex; gap: 7px; margin-top: 13px; }
+.ft-preset { flex: 1; height: 35px; border: 1px solid var(--kd-line); border-radius: 8px; font-size: 13px; }
+.ft-preset[aria-pressed="true"], .ft-preset:hover { color: var(--kd-accent-ink); border-color: var(--kd-accent); background: var(--kd-accent-soft); }
+.ft-strict { cursor: pointer; }
+.ft-strict small { display: block; margin: 4px 0; line-height: 1.55; }
+.ft-strict input { flex: none; width: 18px; height: 18px; margin: 0 3px; accent-color: var(--kd-accent); }
+.ft-editor footer { justify-content: flex-end; margin-top: 20px; }
+.ft-editor footer button { min-height: 39px; padding: 0 16px; border-radius: 11px; font-size: 14px; }
+.ft-editor footer .ft-delete { margin-right: auto; padding: 0 8px; color: var(--kd-danger); }
+.ft-delete:hover { background: color-mix(in srgb, var(--kd-danger) 8%, transparent); }
+.ft-warning, .ft-error { line-height: 1.8; overflow-wrap: anywhere; color: var(--kd-ink-2); }
+.ft-error { margin-top: 10px; color: var(--kd-danger); font-size: 13px; }
+
+@container (max-width: 480px) {
+  .ft-row { gap: 8px; padding: 0 10px; }
+  .ft-check > span { width: 17px; height: 17px; }
+  .ft-detail { font-size: 12px; }
+  .ft-detail > i { margin: 0 3px; }
+  .ft-launch { min-width: 64px; height: 32px; padding: 0 10px; }
+  .ft-rounds { gap: 2px; }
+  .ft-rounds svg { width: 13px; height: 13px; }
+}
+@container (max-width: 387px) {
+  .ft-rounds svg { display: none; }
+  .ft-rounds small { margin: 0; }
+}
+@container (max-width: 315px) {
+  .ft-row { padding: 0 5px; gap: 5px; }
+  .ft-detail { gap: 3px; }
+  .ft-detail > svg { display: none; }
+  .ft-launch { min-width: 54px; padding: 0 7px; font-size: 12px; }
+}
+@media (max-width: 1100px) {
+  .kd-card.ft-todos { padding-inline: 16px; }
+}
+@media (max-height: 705px) {
+  .kd-card.ft-todos { padding-block: 16px; --ft-gap: 9px; }
+  .ft-heading { margin-bottom: 11px; }
+  .ft-editor { padding-block: 18px; }
+  .ft-editor > header { margin-bottom: 12px; }
+  .ft-field { padding-block: 10px; }
+  .ft-editor footer { margin-top: 15px; }
+}

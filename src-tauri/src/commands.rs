@@ -625,9 +625,14 @@ pub async fn import_schedule(
     state: State<'_, AppState>,
     date: String,
     schedule: ScheduleImport,
+    create_task_indices: Option<Vec<usize>>,
 ) -> Result<Vec<ScheduleItem>, String> {
     let storage = state.storage.clone();
-    blocking(move || storage.import_schedule(date, schedule)).await
+    blocking(move || match create_task_indices {
+        Some(indices) => storage.import_schedule_with_tasks(date, schedule, &indices),
+        None => storage.import_schedule(date, schedule),
+    })
+    .await
 }
 
 #[tauri::command]

@@ -18,6 +18,31 @@ pub fn display_name(value: &str, fallback: &str) -> String {
     }
 }
 
+pub fn is_browser(executable: &str) -> bool {
+    matches!(
+        executable,
+        "msedge.exe"
+            | "chrome.exe"
+            | "firefox.exe"
+            | "quark.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "opera_gx.exe"
+            | "vivaldi.exe"
+            | "chromium.exe"
+            | "arc.exe"
+            | "browser.exe"
+            | "360chrome.exe"
+            | "360se.exe"
+            | "qqbrowser.exe"
+            | "sogouexplorer.exe"
+            | "iexplore.exe"
+            | "waterfox.exe"
+            | "librewolf.exe"
+            | "zen.exe"
+    )
+}
+
 pub fn matches(path: &str, name: &str, patterns: &str) -> bool {
     patterns
         .split([';', ','])
